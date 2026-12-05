@@ -247,21 +247,6 @@ static inline uint32_t SlotState(ParkedTask * t)
     return SlotWordState(SlotLoad(t));
 }
 
-static inline bool SlotClaimFreeForParking(ParkedTask * t, uint64_t * outGen)
-{
-    uint64_t expected = SlotLoad(t);
-    if (SlotWordState(expected) != kSlotFree) return false;
-    uint64_t nextGen = SlotWordGen(expected) + 1ull;
-    if (nextGen == 0) nextGen = 1ull;
-    uint64_t desired = MakeSlotWord(nextGen, kSlotParking);
-    if (!__atomic_compare_exchange_n(&t->stateWord, &expected, desired, false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        return false;
-    }
-    *outGen = nextGen;
-    return true;
-}
-
 static inline bool SlotCASGen(ParkedTask * t, uint64_t gen, uint32_t from, uint32_t to)
 {
     uint64_t expected = MakeSlotWord(gen, from);
