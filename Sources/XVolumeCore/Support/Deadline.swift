@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import os
 
@@ -10,14 +11,17 @@ public enum DeadlineError: Error, Equatable, Sendable {
 /// The loser calls `finish` too, and is ignored. Results that arrive before
 /// anyone is waiting are buffered, so the race cannot be lost to scheduling.
 private final class DeadlineGate<T: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private var continuation: CheckedContinuation<T, any Error>?
     private var buffered: Result<T, any Error>?
     private var settled = false
 
     func finish(_ result: Result<T, any Error>) {
         lock.lock()
-        if settled { lock.unlock(); return }
+        if settled {
+            lock.unlock()
+            return
+        }
         settled = true
         let waiting = continuation
         continuation = nil
@@ -41,6 +45,9 @@ private final class DeadlineGate<T: Sendable>: @unchecked Sendable {
     }
 }
 
+/// Process-wide zero-Task deadline watchdog shared by `withDeadline`.
+private let sharedWithDeadlineWatchdog = SharedDeadlineWatchdog()
+
 /// Run `operation` with an optional deadline. On timeout the operation task is
 /// cancelled and `DeadlineError.timedOut` is thrown.
 ///
@@ -48,10 +55,10 @@ private final class DeadlineGate<T: Sendable>: @unchecked Sendable {
 /// the point. A task-group race cannot deliver it: the group waits for every
 /// child, and a task suspended on a plain continuation never observes
 /// `cancelAll()`, so the deadline fires and changes nothing (an FSKit
-/// volume once hung for eight hours behind exactly this). So the racers are
-/// unstructured tasks and the winner is delivered through a gate. The cost —
-/// deliberate — is that a genuinely uncancellable loser leaks a suspended
-/// task, which is a few kilobytes, versus a machine that needs a reboot.
+/// volume once hung for eight hours behind exactly this). So the operation runs
+/// in an unstructured task while the timeout is driven by the shared
+/// `DispatchSourceTimer`-backed watchdog (eliminating the second `Task.sleep`
+/// task per call), and the winner is delivered through a gate.
 public func withDeadline<T: Sendable>(
     _ duration: Duration?,
     operation: @escaping @Sendable () async throws -> T
@@ -64,23 +71,22 @@ public func withDeadline<T: Sendable>(
         do { gate.finish(.success(try await operation())) }
         catch { gate.finish(.failure(error)) }
     }
-    let timer = Task {
-        do {
-            try await Task.sleep(for: duration)
-            gate.finish(.failure(DeadlineError.timedOut))
-        } catch {
-            // Cancelled because the work won. Nothing to report.
-        }
+    let wdID = sharedWithDeadlineWatchdog.register(timeout: duration) {
+        work.cancel()
+        gate.finish(.failure(DeadlineError.timedOut))
     }
-    defer { work.cancel(); timer.cancel() }
+    defer {
+        sharedWithDeadlineWatchdog.unregister(wdID)
+        work.cancel()
+    }
 
     // The caller being cancelled has to reach the operation too, or a cancelled
     // read would leave its SCSI task outstanding at the target.
     return try await withTaskCancellationHandler {
         try await gate.value()
     } onCancel: {
+        sharedWithDeadlineWatchdog.unregister(wdID)
         work.cancel()
-        timer.cancel()
         gate.finish(.failure(CancellationError()))
     }
 }
@@ -106,177 +112,266 @@ public func withDeadline<T: Sendable>(
 
 /// Single shared deadline watchdog replacing per-command `Task.sleep` timers.
 ///
-/// Lazily spawns at most one background loop task on first registration,
-/// suspends indefinitely when no entries are registered (0% idle CPU), and
-/// sleeps until the earliest active deadline (at most one wakeup per timeout
-/// interval under sustained load while preserving sub-millisecond accuracy).
-///
-/// The background loop retains only the internal `Core` storage, so dropping
-/// the `SharedDeadlineWatchdog` handle automatically triggers `deinit` ->
-/// `shutdown()` with zero retain cycles or leaked tasks.
+/// Backed by an O(1) generation-tagged slot slab, an intrusive binary min-heap,
+/// and a single lazily-created `DispatchSourceTimer` on a shared GCD timer queue:
+/// - **Zero Swift `Task` allocations** and zero cooperative thread-pool usage.
+/// - **Zero `Dictionary` hashing** on `register` / `unregister` (pure O(1) array indexing).
+/// - **Zero kernel timer syscalls** in steady state when newly registered deadlines
+///   are not earlier than the currently armed timer target.
+/// - **0% idle CPU** (disarms timer to `.distantFuture` when drained).
+/// - Dropping the `SharedDeadlineWatchdog` handle immediately triggers `deinit` ->
+///   `shutdown()`, cancelling the timer with zero retain cycles.
 public final class SharedDeadlineWatchdog: Sendable {
-    private final class Core: Sendable {
-        struct Entry: Sendable {
-            let deadline: ContinuousClock.Instant
-            let onExpire: @Sendable () -> Void
+    private static let timerQueue = DispatchQueue(
+        label: "io.wangan.xvolume.shared-deadline-watchdog",
+        qos: .userInitiated
+    )
+
+    private static let slotMask: UInt64 = 0x00FF_FFFF // 16M concurrent slots
+    private static let slotBits: UInt64 = 24
+    private static let maxGeneration: UInt64 = UInt64.max >> 24
+    private static let maxDeadlineNanos: UInt64 = UInt64.max - 1
+
+    @inline(__always)
+    private static func durationToNanos(_ duration: Duration) -> UInt64 {
+        let (seconds, attoseconds) = duration.components
+        if seconds >= 0 && seconds <= 1_000_000_000 {
+            if seconds == 0 && attoseconds <= 0 { return 0 }
+            let attoNanos: UInt64 = attoseconds > 0 ? UInt64(attoseconds / 1_000_000_000) : 0
+            return UInt64(seconds) &* 1_000_000_000 &+ attoNanos
+        }
+        if seconds < 0 { return 0 }
+        let (secNanos, mulOverflow) = UInt64(seconds).multipliedReportingOverflow(by: 1_000_000_000)
+        if mulOverflow { return maxDeadlineNanos }
+        let attoNanos: UInt64 = attoseconds > 0 ? UInt64(attoseconds / 1_000_000_000) : 0
+        let (total, addOverflow) = secNanos.addingReportingOverflow(attoNanos)
+        return addOverflow ? maxDeadlineNanos : min(total, maxDeadlineNanos)
+    }
+
+    private final class Core: @unchecked Sendable {
+        struct HeapNode {
+            var deadlineNanos: UInt64
+            var slotIndex: Int
         }
 
-        struct State: Sendable {
-            var closed: Bool = false
-            var nextID: UInt64 = 1
-            var entries: [UInt64: Entry] = [:]
-            var idleWaiter: CheckedContinuation<Void, Never>? = nil
-            var sleepTask: Task<Void, Never>? = nil
-            var sleepTarget: ContinuousClock.Instant? = nil
-            var loopTask: Task<Void, Never>? = nil
+        struct Slot {
+            var generation: UInt64
+            var heapIndex: Int // -1 when free
+            var onExpire: (@Sendable () -> Void)?
         }
 
-        let state = OSAllocatedUnfairLock<State>(initialState: State())
+        private let lock = OSAllocatedUnfairLock()
+        private var closed: Bool = false
+        private var slots: ContiguousArray<Slot> = []
+        private var freeSlots: ContiguousArray<Int> = []
+        private var heap: ContiguousArray<HeapNode> = []
+        private var timer: DispatchSourceTimer? = nil
+        private var armedTargetNanos: UInt64 = UInt64.max
+
+        @inline(__always)
+        private func siftUpLocked(_ startPos: Int) {
+            var pos = startPos
+            let item = heap[pos]
+            while pos > 0 {
+                let parent = (pos &- 1) >> 1
+                let parentNode = heap[parent]
+                if item.deadlineNanos >= parentNode.deadlineNanos {
+                    break
+                }
+                heap[pos] = parentNode
+                slots[parentNode.slotIndex].heapIndex = pos
+                pos = parent
+            }
+            heap[pos] = item
+            slots[item.slotIndex].heapIndex = pos
+        }
+
+        @inline(__always)
+        private func siftDownLocked(_ startPos: Int) {
+            let count = heap.count
+            var pos = startPos
+            let item = heap[pos]
+            while true {
+                let left = (pos << 1) &+ 1
+                if left >= count { break }
+                let right = left &+ 1
+                let smallest = (right < count && heap[right].deadlineNanos < heap[left].deadlineNanos)
+                    ? right
+                    : left
+                let childNode = heap[smallest]
+                if item.deadlineNanos <= childNode.deadlineNanos {
+                    break
+                }
+                heap[pos] = childNode
+                slots[childNode.slotIndex].heapIndex = pos
+                pos = smallest
+            }
+            heap[pos] = item
+            slots[item.slotIndex].heapIndex = pos
+        }
+
+        @inline(__always)
+        private func removeAtHeapIndexLocked(_ pos: Int) {
+            let lastIdx = heap.count &- 1
+            let last = heap.removeLast()
+            if pos < lastIdx {
+                heap[pos] = last
+                slots[last.slotIndex].heapIndex = pos
+                if pos > 0 && last.deadlineNanos < heap[(pos &- 1) >> 1].deadlineNanos {
+                    siftUpLocked(pos)
+                } else {
+                    siftDownLocked(pos)
+                }
+            }
+        }
+
+        @inline(__always)
+        private func releaseSlotLocked(_ slotIdx: Int) {
+            slots[slotIdx].heapIndex = -1
+            slots[slotIdx].onExpire = nil
+            var nextGen = slots[slotIdx].generation &+ 1
+            if nextGen > SharedDeadlineWatchdog.maxGeneration {
+                nextGen = 1
+            }
+            slots[slotIdx].generation = nextGen
+            freeSlots.append(slotIdx)
+        }
 
         func register(
             timeout: Duration,
             onExpire: @escaping @Sendable () -> Void
         ) -> UInt64 {
-            let deadline = ContinuousClock.now.advanced(by: timeout)
-            let (id, wakeIdle, cancelSleep, shouldStartLoop): (
-                UInt64,
-                CheckedContinuation<Void, Never>?,
-                Task<Void, Never>?,
-                Bool
-            ) = state.withLock { s in
-                guard !s.closed else { return (0, nil, nil, false) }
-                let id = s.nextID
-                s.nextID &+= 1
-                s.entries[id] = Entry(deadline: deadline, onExpire: onExpire)
-                let idle = s.idleWaiter
-                s.idleWaiter = nil
-                var sleeperToCancel: Task<Void, Never>? = nil
-                if let target = s.sleepTarget, deadline < target {
-                    sleeperToCancel = s.sleepTask
-                    s.sleepTask = nil
-                    s.sleepTarget = nil
-                }
-                let needLoop = s.loopTask == nil
-                return (id, idle, sleeperToCancel, needLoop)
+            let now = DispatchTime.now().uptimeNanoseconds
+            let delta = SharedDeadlineWatchdog.durationToNanos(timeout)
+            let rawDeadline = now &+ delta
+            let deadlineNanos = (rawDeadline < now || rawDeadline >= SharedDeadlineWatchdog.maxDeadlineNanos)
+                ? SharedDeadlineWatchdog.maxDeadlineNanos
+                : rawDeadline
+
+            lock.lock()
+            if closed {
+                lock.unlock()
+                return 0
             }
-            if shouldStartLoop {
-                let task = Task { [self] in
-                    await self.runLoop()
+            let slotIdx: Int
+            let gen: UInt64
+            if let recycled = freeSlots.popLast() {
+                slotIdx = recycled
+                gen = slots[slotIdx].generation
+                slots[slotIdx].onExpire = onExpire
+            } else {
+                guard slots.count < Int(SharedDeadlineWatchdog.slotMask) else {
+                    lock.unlock()
+                    return 0
                 }
-                let cancelNewTask = state.withLock { s -> Bool in
-                    if s.closed || s.loopTask != nil {
-                        return true
-                    }
-                    s.loopTask = task
-                    return false
-                }
-                if cancelNewTask {
-                    task.cancel()
-                }
+                slotIdx = slots.count
+                gen = 1
+                slots.append(Slot(generation: gen, heapIndex: -1, onExpire: onExpire))
             }
-            wakeIdle?.resume()
-            cancelSleep?.cancel()
-            return id
+
+            let heapPos = heap.count
+            heap.append(HeapNode(deadlineNanos: deadlineNanos, slotIndex: slotIdx))
+            if heapPos == 0 {
+                slots[slotIdx].heapIndex = 0
+            } else if deadlineNanos >= heap[(heapPos &- 1) >> 1].deadlineNanos {
+                // Monotonic common case: zero swaps.
+                slots[slotIdx].heapIndex = heapPos
+            } else {
+                siftUpLocked(heapPos)
+            }
+
+            if let timer {
+                if deadlineNanos < armedTargetNanos {
+                    armedTargetNanos = deadlineNanos
+                    timer.schedule(
+                        deadline: DispatchTime(uptimeNanoseconds: deadlineNanos),
+                        leeway: .nanoseconds(0)
+                    )
+                }
+            } else {
+                let timer = DispatchSource.makeTimerSource(
+                    flags: .strict,
+                    queue: SharedDeadlineWatchdog.timerQueue
+                )
+                timer.setEventHandler { [weak self] in
+                    self?.handleTimerFired()
+                }
+                self.timer = timer
+                armedTargetNanos = deadlineNanos
+                timer.schedule(
+                    deadline: DispatchTime(uptimeNanoseconds: deadlineNanos),
+                    leeway: .nanoseconds(0)
+                )
+                timer.resume()
+            }
+
+            let handle = (gen << SharedDeadlineWatchdog.slotBits) | UInt64(slotIdx)
+            lock.unlock()
+            return handle
         }
 
         func unregister(_ id: UInt64) {
             guard id != 0 else { return }
-            _ = state.withLock { s in
-                s.entries.removeValue(forKey: id)
+            let slotIdx = Int(id & SharedDeadlineWatchdog.slotMask)
+            let gen = id >> SharedDeadlineWatchdog.slotBits
+            lock.lock()
+            if slotIdx < slots.count {
+                let heapIdx = slots[slotIdx].heapIndex
+                if heapIdx >= 0 && slots[slotIdx].generation == gen {
+                    if heapIdx == heap.count &- 1 {
+                        heap.removeLast()
+                    } else {
+                        removeAtHeapIndexLocked(heapIdx)
+                    }
+                    releaseSlotLocked(slotIdx)
+                }
+            }
+            lock.unlock()
+        }
+
+        private func handleTimerFired() {
+            let now = DispatchTime.now().uptimeNanoseconds
+            var expired: [@Sendable () -> Void] = []
+            lock.lock()
+            if !closed {
+                while !heap.isEmpty && heap[0].deadlineNanos <= now {
+                    let slotIdx = heap[0].slotIndex
+                    if let cb = slots[slotIdx].onExpire {
+                        expired.append(cb)
+                    }
+                    removeAtHeapIndexLocked(0)
+                    releaseSlotLocked(slotIdx)
+                }
+                if let timer {
+                    if let next = heap.first?.deadlineNanos {
+                        armedTargetNanos = next
+                        timer.schedule(
+                            deadline: DispatchTime(uptimeNanoseconds: next),
+                            leeway: .nanoseconds(0)
+                        )
+                    } else {
+                        armedTargetNanos = UInt64.max
+                        timer.schedule(deadline: .distantFuture)
+                    }
+                }
+            }
+            lock.unlock()
+            for cb in expired {
+                cb()
             }
         }
 
         func shutdown() {
-            let (idle, sleepTask, loopTask): (
-                CheckedContinuation<Void, Never>?,
-                Task<Void, Never>?,
-                Task<Void, Never>?
-            ) = state.withLock { s in
-                s.closed = true
-                s.entries.removeAll()
-                let idle = s.idleWaiter
-                let sleepTask = s.sleepTask
-                let loopTask = s.loopTask
-                s.idleWaiter = nil
-                s.sleepTask = nil
-                s.sleepTarget = nil
-                s.loopTask = nil
-                return (idle, sleepTask, loopTask)
-            }
-            idle?.resume()
-            sleepTask?.cancel()
-            loopTask?.cancel()
-        }
-
-        func runLoop() async {
-            while !Task.isCancelled {
-                let now = ContinuousClock.now
-                let (shouldExit, expiredCallbacks, earliestDeadline): (
-                    Bool,
-                    [@Sendable () -> Void],
-                    ContinuousClock.Instant?
-                ) = state.withLock { s in
-                    if s.closed { return (true, [], nil) }
-                    var expired: [@Sendable () -> Void] = []
-                    var expiredKeys: [UInt64] = []
-                    var earliest: ContinuousClock.Instant? = nil
-                    for (id, entry) in s.entries {
-                        if entry.deadline <= now {
-                            expiredKeys.append(id)
-                            expired.append(entry.onExpire)
-                        } else if let cur = earliest {
-                            if entry.deadline < cur { earliest = entry.deadline }
-                        } else {
-                            earliest = entry.deadline
-                        }
-                    }
-                    for key in expiredKeys {
-                        s.entries.removeValue(forKey: key)
-                    }
-                    return (false, expired, earliest)
-                }
-                if shouldExit { return }
-                for cb in expiredCallbacks { cb() }
-
-                guard let target = earliestDeadline else {
-                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                        let resumeNow = state.withLock { s -> Bool in
-                            if s.closed || Task.isCancelled || !s.entries.isEmpty {
-                                return true
-                            }
-                            s.idleWaiter = cont
-                            return false
-                        }
-                        if resumeNow {
-                            cont.resume()
-                        }
-                    }
-                    continue
-                }
-
-                let sleeper = Task<Void, Never> {
-                    _ = try? await Task.sleep(until: target, clock: .continuous)
-                }
-                let cancelImmediately = state.withLock { s -> Bool in
-                    if s.closed || Task.isCancelled { return true }
-                    if let minNow = s.entries.values.map(\.deadline).min(), minNow < target {
-                        return true
-                    }
-                    s.sleepTask = sleeper
-                    s.sleepTarget = target
-                    return false
-                }
-                if cancelImmediately {
-                    sleeper.cancel()
-                }
-                await sleeper.value
-                state.withLock { s in
-                    if s.sleepTask == sleeper {
-                        s.sleepTask = nil
-                        s.sleepTarget = nil
-                    }
-                }
-            }
+            lock.lock()
+            closed = true
+            slots.removeAll()
+            freeSlots.removeAll()
+            heap.removeAll()
+            let timerToCancel = timer
+            timer = nil
+            armedTargetNanos = UInt64.max
+            lock.unlock()
+            timerToCancel?.cancel()
         }
     }
 

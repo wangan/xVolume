@@ -33,10 +33,24 @@ public final class GenerationScopedReadCache: Sendable {
         var deviceIdentity: String
         var activeGeneration: UInt64
         var blockSize: Int
+        var blockSizeU64: UInt64
+        var blockSizeIsPow2: Bool
+        var blockSizeShift: Int
+        var blockSizeMask: UInt64
         var maxCachedBlocks: Int
         var blocks: [UInt64: Data] = [:]
         var lru = LRUOrder<UInt64>()
         var invalidationEvents: UInt64 = 0
+
+        mutating func updateBlockSize(_ bs: Int, maxCachedBlocks: Int) {
+            self.blockSize = bs
+            self.blockSizeU64 = UInt64(bs)
+            let pow2 = bs.nonzeroBitCount == 1
+            self.blockSizeIsPow2 = pow2
+            self.blockSizeShift = pow2 ? bs.trailingZeroBitCount : 0
+            self.blockSizeMask = pow2 ? (UInt64(bs) &- 1) : 0
+            self.maxCachedBlocks = maxCachedBlocks
+        }
     }
 
     private let state: OSAllocatedUnfairLock<State>
@@ -49,10 +63,15 @@ public final class GenerationScopedReadCache: Sendable {
     ) {
         let bs = max(512, blockSize)
         let maxBlocks = max(1, maxCachedBytes / bs)
+        let pow2 = bs.nonzeroBitCount == 1
         self.state = OSAllocatedUnfairLock(initialState: State(
             deviceIdentity: deviceIdentity,
             activeGeneration: initialGeneration,
             blockSize: bs,
+            blockSizeU64: UInt64(bs),
+            blockSizeIsPow2: pow2,
+            blockSizeShift: pow2 ? bs.trailingZeroBitCount : 0,
+            blockSizeMask: pow2 ? (UInt64(bs) &- 1) : 0,
             maxCachedBlocks: maxBlocks
         ))
     }
@@ -62,15 +81,13 @@ public final class GenerationScopedReadCache: Sendable {
         state.withLock { s in
             if s.blockSize != bs {
                 let totalBytes = maxCachedBytes ?? (s.maxCachedBlocks * s.blockSize)
-                s.blockSize = bs
-                s.maxCachedBlocks = max(1, totalBytes / bs)
+                s.updateBlockSize(bs, maxCachedBlocks: max(1, totalBytes / bs))
                 s.blocks.removeAll()
-                s.lru = LRUOrder<UInt64>()
+                s.lru.removeAll()
                 s.invalidationEvents &+= 1
             } else if let maxCachedBytes {
                 s.maxCachedBlocks = max(1, maxCachedBytes / bs)
-                while s.blocks.count > s.maxCachedBlocks, let oldest = s.lru.oldest {
-                    s.lru.remove(oldest)
+                while s.blocks.count > s.maxCachedBlocks, let oldest = s.lru.popOldest() {
                     s.blocks.removeValue(forKey: oldest)
                 }
             }
@@ -91,7 +108,7 @@ public final class GenerationScopedReadCache: Sendable {
                 s.deviceIdentity = deviceIdentity
                 s.activeGeneration = generation
                 s.blocks.removeAll()
-                s.lru = LRUOrder<UInt64>()
+                s.lru.removeAll()
                 s.invalidationEvents &+= 1
                 return nil
             }
@@ -99,31 +116,70 @@ public final class GenerationScopedReadCache: Sendable {
                 if generation > s.activeGeneration {
                     s.activeGeneration = generation
                     s.blocks.removeAll()
-                    s.lru = LRUOrder<UInt64>()
+                    s.lru.removeAll()
                     s.invalidationEvents &+= 1
                 }
                 return nil
             }
             let bs = s.blockSize
-            guard bs > 0,
-                  offset % UInt64(bs) == 0,
-                  length % bs == 0,
-                  !offset.addingReportingOverflow(UInt64(length - 1)).overflow
-            else {
-                return nil
+            guard bs > 0, !s.blocks.isEmpty else { return nil }
+            let startLBA: UInt64
+            let blockCount: Int
+            if s.blockSizeIsPow2 {
+                let mask = s.blockSizeMask
+                guard (offset & mask) == 0,
+                      (UInt64(length) & mask) == 0,
+                      !offset.addingReportingOverflow(UInt64(length - 1)).overflow
+                else { return nil }
+                startLBA = offset >> s.blockSizeShift
+                blockCount = length >> s.blockSizeShift
+            } else {
+                guard offset % s.blockSizeU64 == 0,
+                      length % bs == 0,
+                      !offset.addingReportingOverflow(UInt64(length - 1)).overflow
+                else { return nil }
+                startLBA = offset / s.blockSizeU64
+                blockCount = length / bs
             }
-            let startLBA = offset / UInt64(bs)
-            let blockCount = length / bs
-            var out = Data(capacity: length)
+            guard s.blocks.count >= blockCount else { return nil }
+
+            // Fast path: single-block lookup returns cached Data zero-copy.
+            if blockCount == 1 {
+                guard let blockData = s.blocks[startLBA] else { return nil }
+                s.lru.touch(startLBA)
+                return blockData
+            }
+
+            // Multi-block lookup: verify all blocks are resident BEFORE allocating
+            // output memory or mutating LRU recency, making misses zero-allocation.
             for i in 0..<blockCount {
-                let lba = startLBA + UInt64(i)
-                guard let blockData = s.blocks[lba] else {
+                if s.blocks[startLBA &+ UInt64(i)] == nil {
                     return nil
                 }
-                s.lru.touch(lba)
-                out.append(blockData)
             }
-            return out
+            guard let ptr = malloc(length) else {
+                var out = Data(capacity: length)
+                for i in 0..<blockCount {
+                    let lba = startLBA &+ UInt64(i)
+                    let blockData = s.blocks[lba]!
+                    s.lru.touch(lba)
+                    out.append(blockData)
+                }
+                return out
+            }
+            var dstOffset = 0
+            for i in 0..<blockCount {
+                let lba = startLBA &+ UInt64(i)
+                let blockData = s.blocks[lba]!
+                s.lru.touch(lba)
+                blockData.withUnsafeBytes { src in
+                    if let base = src.baseAddress {
+                        memcpy(ptr.advanced(by: dstOffset), base, bs)
+                    }
+                }
+                dstOffset += bs
+            }
+            return Data(bytesNoCopy: ptr, count: length, deallocator: .free)
         }
     }
 
@@ -141,7 +197,7 @@ public final class GenerationScopedReadCache: Sendable {
                 s.deviceIdentity = deviceIdentity
                 s.activeGeneration = generation
                 s.blocks.removeAll()
-                s.lru = LRUOrder<UInt64>()
+                s.lru.removeAll()
                 s.invalidationEvents &+= 1
             }
             if generation < s.activeGeneration {
@@ -151,34 +207,73 @@ public final class GenerationScopedReadCache: Sendable {
             if generation > s.activeGeneration {
                 s.activeGeneration = generation
                 s.blocks.removeAll()
-                s.lru = LRUOrder<UInt64>()
+                s.lru.removeAll()
                 s.invalidationEvents &+= 1
             }
             let bs = s.blockSize
-            guard bs > 0,
-                  offset % UInt64(bs) == 0,
-                  data.count % bs == 0,
-                  !offset.addingReportingOverflow(UInt64(data.count - 1)).overflow
-            else {
-                // If unaligned or overflowing, invalidate overlapping blocks instead of storing partial blocks.
-                Self.invalidateLocked(&s, offset: offset, length: data.count)
-                return
+            let len = data.count
+            let startLBA: UInt64
+            let blockCount: Int
+            if s.blockSizeIsPow2 {
+                let mask = s.blockSizeMask
+                guard bs > 0,
+                      (offset & mask) == 0,
+                      (UInt64(len) & mask) == 0,
+                      !offset.addingReportingOverflow(UInt64(len - 1)).overflow
+                else {
+                    Self.invalidateLocked(&s, offset: offset, length: len)
+                    return
+                }
+                startLBA = offset >> s.blockSizeShift
+                blockCount = len >> s.blockSizeShift
+            } else {
+                guard bs > 0,
+                      offset % s.blockSizeU64 == 0,
+                      len % bs == 0,
+                      !offset.addingReportingOverflow(UInt64(len - 1)).overflow
+                else {
+                    Self.invalidateLocked(&s, offset: offset, length: len)
+                    return
+                }
+                startLBA = offset / s.blockSizeU64
+                blockCount = len / bs
             }
-            let startLBA = offset / UInt64(bs)
-            let blockCount = data.count / bs
-            var cursor = data.startIndex
-            for i in 0..<blockCount {
-                let lba = startLBA + UInt64(i)
-                let slice = Data(data[cursor ..< cursor + bs])
-                cursor += bs
-                if s.blocks[lba] == nil && s.blocks.count >= s.maxCachedBlocks {
-                    if let oldest = s.lru.oldest {
-                        s.lru.remove(oldest)
+
+            if blockCount == 1 {
+                let stored = data.startIndex == 0 ? data : Data(data)
+                if s.blocks[startLBA] == nil && s.blocks.count >= s.maxCachedBlocks {
+                    if let oldest = s.lru.popOldest() {
                         s.blocks.removeValue(forKey: oldest)
                     }
                 }
-                s.blocks[lba] = slice
-                s.lru.touch(lba)
+                s.blocks[startLBA] = stored
+                s.lru.touch(startLBA)
+                return
+            }
+
+            // If populating more blocks than the cache holds, skip prefix blocks
+            // that would immediately be evicted before this call returns.
+            let firstIdx = max(0, blockCount - s.maxCachedBlocks)
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                for i in firstIdx..<blockCount {
+                    let lba = startLBA &+ UInt64(i)
+                    let blockData: Data
+                    if let ptr = malloc(bs) {
+                        memcpy(ptr, base.advanced(by: i * bs), bs)
+                        blockData = Data(bytesNoCopy: ptr, count: bs, deallocator: .free)
+                    } else {
+                        let start = data.startIndex + i * bs
+                        blockData = Data(data[start ..< start + bs])
+                    }
+                    if s.blocks[lba] == nil && s.blocks.count >= s.maxCachedBlocks {
+                        if let oldest = s.lru.popOldest() {
+                            s.blocks.removeValue(forKey: oldest)
+                        }
+                    }
+                    s.blocks[lba] = blockData
+                    s.lru.touch(lba)
+                }
             }
         }
     }
@@ -199,7 +294,7 @@ public final class GenerationScopedReadCache: Sendable {
             }
             if !s.blocks.isEmpty {
                 s.blocks.removeAll()
-                s.lru = LRUOrder<UInt64>()
+                s.lru.removeAll()
             }
             s.invalidationEvents &+= 1
         }
@@ -215,13 +310,20 @@ public final class GenerationScopedReadCache: Sendable {
 
     private static func invalidateLocked(_ s: inout State, offset: UInt64, length: Int) {
         guard length > 0, s.blockSize > 0, !s.blocks.isEmpty else { return }
-        let bs = UInt64(s.blockSize)
-        let firstLBA = offset / bs
+        let firstLBA: UInt64
+        let lastLBA: UInt64
         let (rawLastByte, overflow) = offset.addingReportingOverflow(UInt64(length - 1))
         let lastByte = overflow ? UInt64.max : rawLastByte
-        let lastLBA = lastByte / bs // inclusive; guaranteed >= firstLBA
+        if s.blockSizeIsPow2 {
+            firstLBA = offset >> s.blockSizeShift
+            lastLBA = lastByte >> s.blockSizeShift
+        } else {
+            let bs = s.blockSizeU64
+            firstLBA = offset / bs
+            lastLBA = lastByte / bs // inclusive; guaranteed >= firstLBA
+        }
         var removedAny = false
-        let spanBlocks = lastLBA - firstLBA
+        let spanBlocks = lastLBA &- firstLBA
         if spanBlocks < UInt64(s.blocks.count) {
             for lba in firstLBA ... lastLBA {
                 if s.blocks.removeValue(forKey: lba) != nil {
@@ -230,7 +332,10 @@ public final class GenerationScopedReadCache: Sendable {
                 }
             }
         } else {
-            let matching = s.blocks.keys.filter { $0 >= firstLBA && $0 <= lastLBA }
+            var matching: [UInt64] = []
+            for lba in s.blocks.keys where lba >= firstLBA && lba <= lastLBA {
+                matching.append(lba)
+            }
             for lba in matching {
                 s.blocks.removeValue(forKey: lba)
                 s.lru.remove(lba)
@@ -347,13 +452,13 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         let rawLength: Int
         let descriptors: [BlockUnmapDescriptor]
         let deadlineNanos: UInt64?
-        let timeoutLabel: String
+        let timeoutLabel: String?
         let initialTrace: IORequestTrace
         var reservedBufferedBytes: Int
         var payload: Data? = nil
         let resumeFailure: @Sendable (any Error) -> Void
         var prepTask: Task<Void, Never>?
-        var timeoutTask: Task<Void, Never>?
+        var timeoutHandle: UInt64 = 0
     }
 
     private enum PendingOperation {
@@ -371,6 +476,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
             payloadBox: PayloadBox,
             options: IOPersistenceOptions,
             trace: IORequestTrace,
+            captureInitialGeneration: Bool,
             continuation: OnceContinuation<IORequestTrace>
         )
         case rmw(
@@ -402,10 +508,11 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         let inFlightCostBytes: Int
         let deadlineNanos: UInt64?
         let op: PendingOperation
-        var timeoutTask: Task<Void, Never>?
+        var timeoutHandle: UInt64 = 0
         var experiencedBackpressure: Bool = false
         var experiencedRangeConflict: Bool = false
 
+        @inline(__always)
         var isWriteLike: Bool {
             switch op {
             case .write, .rmw, .unmap: return true
@@ -413,25 +520,28 @@ public actor BlockStorageEngine: BlockDeviceBackend {
             }
         }
 
+        @inline(__always)
         var isFlush: Bool {
             if case .flush = op { return true }
             return false
         }
 
-        var lbaRanges: [LBARange] {
+        @inline(__always)
+        var inlineRanges: InlineLBARanges {
             switch op {
-            case .read(let r, _, _, _, _, _): return [r]
-            case .write(let r, _, _, _, _, _): return [r]
-            case .rmw(let r, _, _, _, _, _): return [r]
-            case .flush: return []
-            case .unmap(let ranges, _, _, _, _): return ranges
+            case .read(let r, _, _, _, _, _): return .single(r)
+            case .write(let r, _, _, _, _, _, _): return .single(r)
+            case .rmw(let r, _, _, _, _, _): return .single(r)
+            case .flush: return .empty
+            case .unmap(let ranges, _, _, _, _): return ranges.isEmpty ? .empty : .multiple(ranges)
             }
         }
 
+        @inline(__always)
         var entryWaitStartNanos: UInt64 {
             switch op {
             case .read(_, _, _, _, let t, _): return t.frontendReceivedNanos
-            case .write(_, _, _, _, let t, _): return t.frontendReceivedNanos
+            case .write(_, _, _, _, let t, _, _): return t.frontendReceivedNanos
             case .rmw(_, _, _, _, let t, _): return t.frontendReceivedNanos
             case .flush(_, let t, _): return t.frontendReceivedNanos
             case .unmap(_, _, _, let t, _): return t.frontendReceivedNanos
@@ -441,7 +551,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         var timeout: Duration? {
             switch op {
             case .read(_, _, _, let opts, _, _): return opts.timeout
-            case .write(_, _, _, let opts, _, _): return opts.timeout
+            case .write(_, _, _, let opts, _, _, _): return opts.timeout
             case .rmw(_, _, _, let opts, _, _): return opts.timeout
             case .flush(let opts, _, _): return opts.timeout
             case .unmap(_, _, let opts, _, _): return opts.timeout
@@ -452,7 +562,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
             switch op {
             case .read(_, let offset, let length, _, _, _):
                 return "read(\(length)B @ \(offset))"
-            case .write(_, let offset, let box, _, _, _):
+            case .write(_, let offset, let box, _, _, _, _):
                 return "write(\(box.byteCount)B @ \(offset))"
             case .rmw(_, let offset, let box, _, _, _):
                 return "rmw(\(box.byteCount)B @ \(offset))"
@@ -466,7 +576,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         var initialTrace: IORequestTrace {
             switch op {
             case .read(_, _, _, _, let t, _): return t
-            case .write(_, _, _, _, let t, _): return t
+            case .write(_, _, _, _, let t, _, _): return t
             case .rmw(_, _, _, _, let t, _): return t
             case .flush(_, let t, _): return t
             case .unmap(_, _, _, let t, _): return t
@@ -475,7 +585,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
 
         func releasePayload() {
             switch op {
-            case .write(_, _, let box, _, _, _):
+            case .write(_, _, let box, _, _, _, _):
                 _ = box.take()
             case .rmw(_, _, let box, _, _, _):
                 _ = box.take()
@@ -489,7 +599,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
             switch op {
             case .read(_, _, _, _, _, let cont):
                 cont.resume(throwing: error)
-            case .write(_, _, _, _, _, let cont):
+            case .write(_, _, _, _, _, _, let cont):
                 cont.resume(throwing: error)
             case .rmw(_, _, _, _, _, let cont):
                 cont.resume(throwing: error)
@@ -504,14 +614,14 @@ public actor BlockStorageEngine: BlockDeviceBackend {
     private struct ActiveSlot {
         let entrySequence: UInt64
         let requestID: UInt64
-        let ranges: [LBARange]
+        let ranges: InlineLBARanges
         let isWriteLike: Bool
         let isFlush: Bool
         let inFlightCostBytes: Int
         var bufferedBytes: Int
-        let op: PendingOperation
+        let op: PendingOperation?
         var backendTask: Task<Void, Never>?
-        var timeoutTask: Task<Void, Never>?
+        var timeoutHandle: UInt64 = 0
         var abandonedByCaller: Bool = false
     }
 
@@ -521,8 +631,13 @@ public actor BlockStorageEngine: BlockDeviceBackend {
     public nonisolated let readCache: GenerationScopedReadCache
 
     private let backend: any BlockDeviceBackend
+    private let timeoutWatchdog = SharedDeadlineWatchdog()
     private var defaultForceUnitAccessOverride: Bool? = nil
     private var cachedBlockSize: Int = 0
+    private var cachedBlockSizeU64: UInt64 = 0
+    private var cachedBlockSizeIsPow2: Bool = false
+    private var cachedBlockSizeShift: Int = 0
+    private var cachedBlockSizeMask: UInt64 = 0
     private var cachedBlockCount: UInt64 = 0
     private var geometryLoaded: Bool = false
 
@@ -536,6 +651,9 @@ public actor BlockStorageEngine: BlockDeviceBackend {
     private var cancelledEntrySequences: Set<UInt64> = []
     private var waitQueue: [WaitQueueEntry] = []
     private var activeSlots: [UInt64: ActiveSlot] = [:]
+    private var activeFlushCount: Int = 0
+    private var activeWriteLikeCount: Int = 0
+    private var currentActiveBufferedBytes: Int = 0
     private var currentInFlightRequests: Int = 0
     private var currentInFlightWriteRequests: Int = 0
     private var currentInFlightReadRequests: Int = 0
@@ -619,6 +737,11 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         }
         let (bs, count) = try await backend.readCapacity()
         cachedBlockSize = bs
+        cachedBlockSizeU64 = UInt64(max(0, bs))
+        let pow2 = bs > 0 && bs.nonzeroBitCount == 1
+        cachedBlockSizeIsPow2 = pow2
+        cachedBlockSizeShift = pow2 ? bs.trailingZeroBitCount : 0
+        cachedBlockSizeMask = pow2 ? (UInt64(bs) &- 1) : 0
         cachedBlockCount = count
         geometryLoaded = true
         if config.enableReadCache {
@@ -729,15 +852,104 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         }
     }
 
-    private func startTimeoutTask(
+    private enum LazyTimeoutLabel: Sendable {
+        case read(offset: UInt64, length: Int)
+        case write(offset: UInt64, length: Int)
+        case rmw(offset: UInt64, length: Int)
+        case flush
+        case unmap(count: Int)
+        case fixed(String)
+
+        func format() -> String {
+            switch self {
+            case .read(let offset, let length):
+                return "read(\(length)B @ \(offset))"
+            case .write(let offset, let length):
+                return "write(\(length)B @ \(offset))"
+            case .rmw(let offset, let length):
+                return "rmw(\(length)B @ \(offset))"
+            case .flush:
+                return "flush"
+            case .unmap(let count):
+                return "unmap(\(count) descriptors)"
+            case .fixed(let s):
+                return s
+            }
+        }
+    }
+
+    private func registerTimeoutLazy(
         entrySequence: UInt64,
-        timeout: Duration,
-        label: String
-    ) -> Task<Void, Never> {
-        Task {
-            try? await Task.sleep(for: timeout)
-            guard !Task.isCancelled else { return }
-            self.handleOperationTimeout(entrySequence: entrySequence, label: label)
+        timeout: Duration?,
+        label: LazyTimeoutLabel
+    ) -> UInt64 {
+        guard let timeout else { return 0 }
+        return timeoutWatchdog.register(timeout: timeout) { [weak self] in
+            guard let self else { return }
+            let formatted = label.format()
+            Task {
+                await self.handleOperationTimeout(entrySequence: entrySequence, label: formatted)
+            }
+        }
+    }
+
+    private func registerTimeout(
+        entrySequence: UInt64,
+        timeout: Duration?,
+        label: @autoclosure () -> String
+    ) -> UInt64 {
+        guard let timeout else { return 0 }
+        let timeoutLabel = label()
+        return timeoutWatchdog.register(timeout: timeout) { [weak self] in
+            guard let self else { return }
+            Task {
+                await self.handleOperationTimeout(entrySequence: entrySequence, label: timeoutLabel)
+            }
+        }
+    }
+
+    @inline(__always)
+    private func cancelTimeout(_ handle: UInt64) {
+        if handle != 0 {
+            timeoutWatchdog.unregister(handle)
+        }
+    }
+
+    @inline(__always)
+    private func lbaRangeAligned(offset: UInt64, length: Int) -> LBARange {
+        if cachedBlockSizeIsPow2 {
+            return LBARange(
+                startLBA: offset >> cachedBlockSizeShift,
+                blockCount: UInt32(length >> cachedBlockSizeShift)
+            )
+        }
+        return LBARange(
+            startLBA: offset / cachedBlockSizeU64,
+            blockCount: UInt32(length / cachedBlockSize)
+        )
+    }
+
+    @inline(__always)
+    private func validateAlignedCached(offset: UInt64, length: Int) throws {
+        if cachedBlockSizeIsPow2 {
+            guard length >= 0,
+                  (offset & cachedBlockSizeMask) == 0,
+                  (UInt64(length) & cachedBlockSizeMask) == 0
+            else {
+                throw BlockDeviceError.misaligned(offset: offset, length: length, blockSize: cachedBlockSize)
+            }
+            let lba = offset >> cachedBlockSizeShift
+            let blocks = UInt32(length >> cachedBlockSizeShift)
+            guard lba &+ UInt64(blocks) <= cachedBlockCount else {
+                throw BlockDeviceError.outOfRange(lba: lba, blocks: blocks, capacity: cachedBlockCount)
+            }
+        } else {
+            try Self.validateAligned(
+                offset: offset,
+                length: length,
+                blockSize: cachedBlockSize,
+                capacity: cachedBlockCount
+            )
         }
     }
 
@@ -750,16 +962,239 @@ public actor BlockStorageEngine: BlockDeviceBackend {
     ) async throws -> (Data, IORequestTrace) {
         let receivedAt = frontendReceivedNanos ?? DispatchTime.now().uptimeNanoseconds
         let opts = options ?? effectiveDefaultPersistence
-        let timeoutLabel = "read(\(length)B @ \(offset))"
         let deadlineNanos = Self.computeDeadlineNanos(receivedAt: receivedAt, timeout: opts.timeout)
 
         try Task.checkCancellation()
         if let deadlineNanos, DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
-            throw BlockDeviceError.operationTimedOut(timeoutLabel)
+            throw BlockDeviceError.operationTimedOut("read(\(length)B @ \(offset))")
         }
         let initialBuffered = max(0, length)
         try validateSubmissionBudget(bufferedBytes: initialBuffered, inFlightCostBytes: initialBuffered)
 
+        // Warm steady-state fast path: geometry is loaded so alignment and range
+        // are known synchronously with zero PreparingSlot and zero prepTask.
+        if geometryLoaded {
+            try validateAlignedCached(offset: offset, length: length)
+            let reqID = allocateRequestID(correlated: correlatedRequestID)
+            let entrySeq = allocateEntrySequence()
+
+            if length == 0 {
+                retireEntrySequence(entrySeq)
+                let gen = await connectionGeneration
+                telemetry.recordReadRequest(bytes: 0)
+                let now = DispatchTime.now().uptimeNanoseconds
+                let doneTrace = IORequestTrace(
+                    requestID: reqID,
+                    entrySequence: entrySeq,
+                    connectionGeneration: gen,
+                    kind: .read,
+                    byteOffset: offset,
+                    byteLength: 0,
+                    fua: false,
+                    frontendReceivedNanos: receivedAt,
+                    schedulerAdmittedNanos: now,
+                    transportDispatchedNanos: now,
+                    backendCompletedNanos: now,
+                    frontendRepliedNanos: now
+                )
+                telemetry.recordRequestTrace(doneTrace, updateDistributions: true)
+                return (Data(), doneTrace)
+            }
+
+            let range = lbaRangeAligned(offset: offset, length: length)
+            let inlineRanges = InlineLBARanges.single(range)
+
+            // Direct fast path: immediately admissible (no conflicts, has budget).
+            if !conflictsWithPreparing(ranges: inlineRanges, isWriteLike: false, isFlush: false, entrySequence: entrySeq),
+               !conflictsWithQueuedAll(ranges: inlineRanges, isWriteLike: false, isFlush: false),
+               !conflictsWithActive(ranges: inlineRanges, isWriteLike: false, isFlush: false),
+               hasFastAdmissionBudget(isWriteLike: false, isFlush: false, bufferedBytes: length, inFlightCostBytes: length) {
+
+                // Sub-path 1: no timeout -> runs directly on caller's Task with zero extra Tasks/continuations.
+                if opts.timeout == nil {
+                    reserveBufferedBytes(length)
+                    telemetry.recordReadRequest(bytes: length)
+                    let admittedNanos = max(receivedAt, DispatchTime.now().uptimeNanoseconds)
+                    let waitNanos = admittedNanos &- receivedAt
+                    telemetry.recordSchedulerWait(nanoseconds: waitNanos, backpressure: false, rangeConflict: false)
+                    let trace = IORequestTrace(
+                        requestID: reqID,
+                        entrySequence: entrySeq,
+                        connectionGeneration: lastObservedBackendGeneration,
+                        kind: .read,
+                        byteOffset: offset,
+                        byteLength: length,
+                        fua: false,
+                        frontendReceivedNanos: receivedAt,
+                        schedulerAdmittedNanos: admittedNanos
+                    )
+                    registerActiveSlot(ActiveSlot(
+                        entrySequence: entrySeq,
+                        requestID: reqID,
+                        ranges: inlineRanges,
+                        isWriteLike: false,
+                        isFlush: false,
+                        inFlightCostBytes: length,
+                        bufferedBytes: length,
+                        op: nil,
+                        backendTask: nil,
+                        timeoutHandle: 0,
+                        abandonedByCaller: false
+                    ))
+                    return try await executeAdmittedReadDirect(
+                        entrySequence: entrySeq,
+                        offset: offset,
+                        length: length,
+                        options: opts,
+                        trace: trace
+                    )
+                }
+
+                // Sub-path 2: timed read immediately admissible -> skips PreparingSlot, prepTask,
+                // WaitQueueEntry, String label allocation, and Task.sleep!
+                reserveBufferedBytes(length)
+                telemetry.recordReadRequest(bytes: length)
+                let lazyLabel = LazyTimeoutLabel.read(offset: offset, length: length)
+                let initialTrace = IORequestTrace(
+                    requestID: reqID,
+                    entrySequence: entrySeq,
+                    connectionGeneration: lastObservedBackendGeneration,
+                    kind: .read,
+                    byteOffset: offset,
+                    byteLength: length,
+                    fua: false,
+                    frontendReceivedNanos: receivedAt
+                )
+                return try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { rawContinuation in
+                        let continuation = OnceContinuation(rawContinuation)
+                        if cancelledEntrySequences.remove(entrySeq) != nil || Task.isCancelled {
+                            retireEntrySequence(entrySeq)
+                            releaseBufferedBytes(length)
+                            recordAbortedTrace(initialTrace)
+                            continuation.resume(throwing: CancellationError())
+                            drainQueue()
+                            return
+                        }
+                        if let deadlineNanos, DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                            retireEntrySequence(entrySeq)
+                            releaseBufferedBytes(length)
+                            recordAbortedTrace(initialTrace)
+                            continuation.resume(throwing: BlockDeviceError.operationTimedOut(lazyLabel.format()))
+                            drainQueue()
+                            return
+                        }
+                        let timeoutHandle = registerTimeoutLazy(entrySequence: entrySeq, timeout: opts.timeout, label: lazyLabel)
+                        let admittedNanos = max(receivedAt, DispatchTime.now().uptimeNanoseconds)
+                        telemetry.recordSchedulerWait(
+                            nanoseconds: admittedNanos &- receivedAt,
+                            backpressure: false,
+                            rangeConflict: false
+                        )
+                        var admittedTrace = initialTrace
+                        admittedTrace.schedulerAdmittedNanos = admittedNanos
+                        let op: PendingOperation = .read(
+                            range: range,
+                            offset: offset,
+                            length: length,
+                            options: opts,
+                            trace: admittedTrace,
+                            continuation: continuation
+                        )
+                        let backendTask = Task {
+                            await self.executeAdmittedRead(
+                                entrySequence: entrySeq,
+                                offset: offset,
+                                length: length,
+                                options: opts,
+                                deadlineNanos: deadlineNanos,
+                                timeoutLabel: lazyLabel,
+                                trace: admittedTrace,
+                                continuation: continuation
+                            )
+                        }
+                        registerActiveSlot(ActiveSlot(
+                            entrySequence: entrySeq,
+                            requestID: reqID,
+                            ranges: inlineRanges,
+                            isWriteLike: false,
+                            isFlush: false,
+                            inFlightCostBytes: length,
+                            bufferedBytes: length,
+                            op: op,
+                            backendTask: backendTask,
+                            timeoutHandle: timeoutHandle,
+                            abandonedByCaller: false
+                        ))
+                    }
+                } onCancel: {
+                    Task {
+                        await self.handleCallerCancellation(entrySequence: entrySeq)
+                    }
+                }
+            }
+
+            // Warm queued path: skips PreparingSlot and prepTask completely,
+            // using SharedDeadlineWatchdog (zero Task.sleep) and lazy timeout label.
+            reserveBufferedBytes(length)
+            telemetry.recordReadRequest(bytes: length)
+            let initialTrace = IORequestTrace(
+                requestID: reqID,
+                entrySequence: entrySeq,
+                connectionGeneration: lastObservedBackendGeneration,
+                kind: .read,
+                byteOffset: offset,
+                byteLength: length,
+                fua: false,
+                frontendReceivedNanos: receivedAt
+            )
+            let lazyLabel = LazyTimeoutLabel.read(offset: offset, length: length)
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { rawContinuation in
+                    let continuation = OnceContinuation(rawContinuation)
+                    if cancelledEntrySequences.remove(entrySeq) != nil || Task.isCancelled {
+                        retireEntrySequence(entrySeq)
+                        releaseBufferedBytes(length)
+                        recordAbortedTrace(initialTrace)
+                        continuation.resume(throwing: CancellationError())
+                        drainQueue()
+                        return
+                    }
+                    if let deadlineNanos, DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                        retireEntrySequence(entrySeq)
+                        releaseBufferedBytes(length)
+                        recordAbortedTrace(initialTrace)
+                        continuation.resume(throwing: BlockDeviceError.operationTimedOut(lazyLabel.format()))
+                        drainQueue()
+                        return
+                    }
+                    let timeoutHandle = registerTimeoutLazy(entrySequence: entrySeq, timeout: opts.timeout, label: lazyLabel)
+                    let entry = WaitQueueEntry(
+                        entrySequence: entrySeq,
+                        requestID: reqID,
+                        bufferedBytes: length,
+                        inFlightCostBytes: length,
+                        deadlineNanos: deadlineNanos,
+                        op: .read(
+                            range: range,
+                            offset: offset,
+                            length: length,
+                            options: opts,
+                            trace: initialTrace,
+                            continuation: continuation
+                        ),
+                        timeoutHandle: timeoutHandle
+                    )
+                    enqueuePrepared(entry, reservedBufferedBytes: length)
+                }
+            } onCancel: {
+                Task {
+                    await self.handleCallerCancellation(entrySequence: entrySeq)
+                }
+            }
+        }
+
+        let timeoutLabel = opts.timeout != nil ? "read(\(length)B @ \(offset))" : nil
         let reqID = allocateRequestID(correlated: correlatedRequestID)
         let entrySeq = allocateEntrySequence()
         reserveBufferedBytes(initialBuffered)
@@ -787,15 +1222,18 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     return
                 }
                 if let deadlineNanos, DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                    retireEntrySequence(entrySeq)
                     releaseBufferedBytes(initialBuffered)
                     recordAbortedTrace(initialTrace)
-                    continuation.resume(throwing: BlockDeviceError.operationTimedOut(timeoutLabel))
+                    continuation.resume(throwing: BlockDeviceError.operationTimedOut(timeoutLabel ?? "read(\(length)B @ \(offset))"))
                     drainQueue()
                     return
                 }
-                let timeoutTask = opts.timeout.map {
-                    startTimeoutTask(entrySequence: entrySeq, timeout: $0, label: timeoutLabel)
-                }
+                let timeoutHandle = registerTimeout(
+                    entrySequence: entrySeq,
+                    timeout: opts.timeout,
+                    label: timeoutLabel ?? "read(\(length)B @ \(offset))"
+                )
                 preparingSlots[entrySeq] = PreparingSlot(
                     entrySequence: entrySeq,
                     requestID: reqID,
@@ -813,7 +1251,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                         continuation.resume(throwing: error)
                     },
                     prepTask: nil,
-                    timeoutTask: timeoutTask
+                    timeoutHandle: timeoutHandle
                 )
                 let task = Task {
                     await self.prepareAndEnqueueRead(
@@ -824,7 +1262,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                         options: opts,
                         receivedAt: receivedAt,
                         deadlineNanos: deadlineNanos,
-                        timeoutLabel: timeoutLabel,
+                        timeoutLabel: timeoutLabel ?? "read(\(length)B @ \(offset))",
                         continuation: continuation
                     )
                 }
@@ -892,7 +1330,8 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         )
 
         if length == 0 {
-            prep.timeoutTask?.cancel()
+            cancelTimeout(prep.timeoutHandle)
+            retireEntrySequence(entrySequence)
             releaseBufferedBytes(prep.reservedBufferedBytes)
             let now = DispatchTime.now().uptimeNanoseconds
             let doneTrace = IORequestTrace(
@@ -929,7 +1368,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                 trace: initialTrace,
                 continuation: continuation
             ),
-            timeoutTask: prep.timeoutTask
+            timeoutHandle: prep.timeoutHandle
         )
         enqueuePrepared(entry, reservedBufferedBytes: prep.reservedBufferedBytes)
     }
@@ -943,12 +1382,11 @@ public actor BlockStorageEngine: BlockDeviceBackend {
     ) async throws -> IORequestTrace {
         let receivedAt = frontendReceivedNanos ?? DispatchTime.now().uptimeNanoseconds
         let opts = options ?? effectiveDefaultPersistence
-        let timeoutLabel = "write(\(data.count)B @ \(offset))"
         let deadlineNanos = Self.computeDeadlineNanos(receivedAt: receivedAt, timeout: opts.timeout)
 
         try Task.checkCancellation()
         if let deadlineNanos, DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
-            throw BlockDeviceError.operationTimedOut(timeoutLabel)
+            throw BlockDeviceError.operationTimedOut("write(\(data.count)B @ \(offset))")
         }
         let initialBuffered = data.count
         try validateSubmissionBudget(
@@ -957,6 +1395,188 @@ public actor BlockStorageEngine: BlockDeviceBackend {
             isWriteLike: true
         )
 
+        // Warm steady-state fast path: geometry is loaded so alignment and range
+        // are validated synchronously.
+        if geometryLoaded {
+            try validateAlignedCached(offset: offset, length: data.count)
+
+            if data.isEmpty {
+                let reqID = allocateRequestID(correlated: correlatedRequestID)
+                let entrySeq = allocateEntrySequence()
+                retireEntrySequence(entrySeq)
+                let gen = await connectionGeneration
+                telemetry.recordWriteRequest(bytes: 0, isRMW: false)
+                let now = DispatchTime.now().uptimeNanoseconds
+                let doneTrace = IORequestTrace(
+                    requestID: reqID,
+                    entrySequence: entrySeq,
+                    connectionGeneration: gen,
+                    kind: .write,
+                    byteOffset: offset,
+                    byteLength: 0,
+                    fua: opts.forceUnitAccess,
+                    frontendReceivedNanos: receivedAt,
+                    schedulerAdmittedNanos: now,
+                    transportDispatchedNanos: now,
+                    backendCompletedNanos: now,
+                    frontendRepliedNanos: now
+                )
+                telemetry.recordRequestTrace(doneTrace, updateDistributions: true)
+                return doneTrace
+            }
+
+            let range = lbaRangeAligned(offset: offset, length: data.count)
+            let inlineRanges = InlineLBARanges.single(range)
+
+            // Immediately admissible (no conflicts with preparing/queued/active, has budget).
+            if !conflictsWithPreparing(ranges: inlineRanges, isWriteLike: true, isFlush: false, entrySequence: nextEntrySequence),
+               !conflictsWithQueuedAll(ranges: inlineRanges, isWriteLike: true, isFlush: false),
+               !conflictsWithActive(ranges: inlineRanges, isWriteLike: true, isFlush: false),
+               hasFastAdmissionBudget(isWriteLike: true, isFlush: false, bufferedBytes: initialBuffered, inFlightCostBytes: initialBuffered) {
+
+                let reqID = allocateRequestID(correlated: correlatedRequestID)
+                let entrySeq = allocateEntrySequence()
+
+                // Sub-path 1: no timeout -> execute directly on caller's Task with zero extra Tasks/continuations.
+                if opts.timeout == nil {
+                    reserveBufferedBytes(initialBuffered)
+                    telemetry.recordWriteRequest(bytes: initialBuffered, isRMW: false)
+                    if config.enableReadCache {
+                        readCache.invalidate(offset: offset, length: initialBuffered)
+                    }
+                    let admittedNanos = max(receivedAt, DispatchTime.now().uptimeNanoseconds)
+                    telemetry.recordSchedulerWait(
+                        nanoseconds: admittedNanos &- receivedAt,
+                        backpressure: false,
+                        rangeConflict: false
+                    )
+                    let trace = IORequestTrace(
+                        requestID: reqID,
+                        entrySequence: entrySeq,
+                        connectionGeneration: lastObservedBackendGeneration,
+                        kind: .write,
+                        byteOffset: offset,
+                        byteLength: initialBuffered,
+                        fua: opts.forceUnitAccess,
+                        frontendReceivedNanos: receivedAt,
+                        schedulerAdmittedNanos: admittedNanos
+                    )
+                    registerActiveSlot(ActiveSlot(
+                        entrySequence: entrySeq,
+                        requestID: reqID,
+                        ranges: inlineRanges,
+                        isWriteLike: true,
+                        isFlush: false,
+                        inFlightCostBytes: initialBuffered,
+                        bufferedBytes: initialBuffered,
+                        op: nil,
+                        backendTask: nil,
+                        timeoutHandle: 0,
+                        abandonedByCaller: false
+                    ))
+                    return try await executeAdmittedWriteDirect(
+                        entrySequence: entrySeq,
+                        offset: offset,
+                        data: data,
+                        options: opts,
+                        trace: trace
+                    )
+                }
+
+                // Sub-path 2: timed write immediately admissible -> skips PreparingSlot, prepTask,
+                // WaitQueueEntry, String label allocation, and Task.sleep! Uses SharedDeadlineWatchdog
+                // + 1 backend Task so uncooperative timeout decoupling and range-lease retention
+                // are 100% preserved.
+                reserveBufferedBytes(initialBuffered)
+                telemetry.recordWriteRequest(bytes: initialBuffered, isRMW: false)
+                if config.enableReadCache {
+                    readCache.invalidate(offset: offset, length: initialBuffered)
+                }
+                let lazyLabel = LazyTimeoutLabel.write(offset: offset, length: initialBuffered)
+                let initialTrace = IORequestTrace(
+                    requestID: reqID,
+                    entrySequence: entrySeq,
+                    connectionGeneration: lastObservedBackendGeneration,
+                    kind: .write,
+                    byteOffset: offset,
+                    byteLength: initialBuffered,
+                    fua: opts.forceUnitAccess,
+                    frontendReceivedNanos: receivedAt
+                )
+                return try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { rawContinuation in
+                        let continuation = OnceContinuation(rawContinuation)
+                        if cancelledEntrySequences.remove(entrySeq) != nil || Task.isCancelled {
+                            retireEntrySequence(entrySeq)
+                            releaseBufferedBytes(initialBuffered)
+                            recordAbortedTrace(initialTrace)
+                            continuation.resume(throwing: CancellationError())
+                            drainQueue()
+                            return
+                        }
+                        if let deadlineNanos, DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                            retireEntrySequence(entrySeq)
+                            releaseBufferedBytes(initialBuffered)
+                            recordAbortedTrace(initialTrace)
+                            continuation.resume(throwing: BlockDeviceError.operationTimedOut(lazyLabel.format()))
+                            drainQueue()
+                            return
+                        }
+                        let timeoutHandle = registerTimeoutLazy(entrySequence: entrySeq, timeout: opts.timeout, label: lazyLabel)
+                        let admittedNanos = max(receivedAt, DispatchTime.now().uptimeNanoseconds)
+                        telemetry.recordSchedulerWait(
+                            nanoseconds: admittedNanos &- receivedAt,
+                            backpressure: false,
+                            rangeConflict: false
+                        )
+                        let payloadBox = PayloadBox(data)
+                        var admittedTrace = initialTrace
+                        admittedTrace.schedulerAdmittedNanos = admittedNanos
+                        let op: PendingOperation = .write(
+                            range: range,
+                            offset: offset,
+                            payloadBox: payloadBox,
+                            options: opts,
+                            trace: admittedTrace,
+                            captureInitialGeneration: true,
+                            continuation: continuation
+                        )
+                        let backendTask = Task {
+                            await self.executeAdmittedWrite(
+                                entrySequence: entrySeq,
+                                offset: offset,
+                                payloadBox: payloadBox,
+                                options: opts,
+                                deadlineNanos: deadlineNanos,
+                                timeoutLabel: lazyLabel,
+                                trace: admittedTrace,
+                                captureInitialGeneration: true,
+                                continuation: continuation
+                            )
+                        }
+                        registerActiveSlot(ActiveSlot(
+                            entrySequence: entrySeq,
+                            requestID: reqID,
+                            ranges: inlineRanges,
+                            isWriteLike: true,
+                            isFlush: false,
+                            inFlightCostBytes: initialBuffered,
+                            bufferedBytes: initialBuffered,
+                            op: op,
+                            backendTask: backendTask,
+                            timeoutHandle: timeoutHandle,
+                            abandonedByCaller: false
+                        ))
+                    }
+                } onCancel: {
+                    Task {
+                        await self.handleCallerCancellation(entrySequence: entrySeq)
+                    }
+                }
+            }
+        }
+
+        let timeoutLabel = opts.timeout != nil ? "write(\(data.count)B @ \(offset))" : nil
         let reqID = allocateRequestID(correlated: correlatedRequestID)
         let entrySeq = allocateEntrySequence()
         reserveBufferedBytes(initialBuffered)
@@ -984,15 +1604,18 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     return
                 }
                 if let deadlineNanos, DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                    retireEntrySequence(entrySeq)
                     releaseBufferedBytes(initialBuffered)
                     recordAbortedTrace(initialTrace)
-                    continuation.resume(throwing: BlockDeviceError.operationTimedOut(timeoutLabel))
+                    continuation.resume(throwing: BlockDeviceError.operationTimedOut(timeoutLabel ?? "write(\(data.count)B @ \(offset))"))
                     drainQueue()
                     return
                 }
-                let timeoutTask = opts.timeout.map {
-                    startTimeoutTask(entrySequence: entrySeq, timeout: $0, label: timeoutLabel)
-                }
+                let timeoutHandle = registerTimeout(
+                    entrySequence: entrySeq,
+                    timeout: opts.timeout,
+                    label: timeoutLabel ?? "write(\(data.count)B @ \(offset))"
+                )
                 let byteCount = data.count
                 preparingSlots[entrySeq] = PreparingSlot(
                     entrySequence: entrySeq,
@@ -1012,7 +1635,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                         continuation.resume(throwing: error)
                     },
                     prepTask: nil,
-                    timeoutTask: timeoutTask
+                    timeoutHandle: timeoutHandle
                 )
                 let task = Task {
                     await self.prepareAndEnqueueWrite(
@@ -1023,7 +1646,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                         options: opts,
                         receivedAt: receivedAt,
                         deadlineNanos: deadlineNanos,
-                        timeoutLabel: timeoutLabel,
+                        timeoutLabel: timeoutLabel ?? "write(\(byteCount)B @ \(offset))",
                         continuation: continuation
                     )
                 }
@@ -1098,7 +1721,8 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         }
 
         if data.isEmpty {
-            prep.timeoutTask?.cancel()
+            cancelTimeout(prep.timeoutHandle)
+            retireEntrySequence(entrySequence)
             releaseBufferedBytes(prep.reservedBufferedBytes)
             let now = DispatchTime.now().uptimeNanoseconds
             let doneTrace = IORequestTrace(
@@ -1133,9 +1757,10 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                 payloadBox: PayloadBox(data),
                 options: options,
                 trace: initialTrace,
+                captureInitialGeneration: false,
                 continuation: continuation
             ),
-            timeoutTask: prep.timeoutTask
+            timeoutHandle: prep.timeoutHandle
         )
         enqueuePrepared(entry, reservedBufferedBytes: prep.reservedBufferedBytes)
     }
@@ -1208,15 +1833,14 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     return
                 }
                 if let deadlineNanos, DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                    retireEntrySequence(entrySeq)
                     releaseBufferedBytes(initialBuffered)
                     recordAbortedTrace(initialTrace)
                     continuation.resume(throwing: BlockDeviceError.operationTimedOut(timeoutLabel))
                     drainQueue()
                     return
                 }
-                let timeoutTask = opts.timeout.map {
-                    startTimeoutTask(entrySequence: entrySeq, timeout: $0, label: timeoutLabel)
-                }
+                let timeoutHandle = registerTimeout(entrySequence: entrySeq, timeout: opts.timeout, label: timeoutLabel)
                 let byteCount = data.count
                 preparingSlots[entrySeq] = PreparingSlot(
                     entrySequence: entrySeq,
@@ -1228,7 +1852,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     rawLength: byteCount,
                     descriptors: [],
                     deadlineNanos: deadlineNanos,
-                    timeoutLabel: timeoutLabel,
+                    timeoutLabel: opts.timeout != nil ? timeoutLabel : nil,
                     initialTrace: initialTrace,
                     reservedBufferedBytes: initialBuffered,
                     payload: data,
@@ -1236,7 +1860,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                         continuation.resume(throwing: error)
                     },
                     prepTask: nil,
-                    timeoutTask: timeoutTask
+                    timeoutHandle: timeoutHandle
                 )
                 let task = Task {
                     await self.prepareAndEnqueueWriteUnaligned(
@@ -1298,7 +1922,8 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         guard let plan = aligner.plan(offset: offset, length: byteCount) else {
             guard var prep = preparingSlots.removeValue(forKey: entrySequence) else { return }
             prep.payload = nil
-            prep.timeoutTask?.cancel()
+            cancelTimeout(prep.timeoutHandle)
+            retireEntrySequence(entrySequence)
             releaseBufferedBytes(prep.reservedBufferedBytes)
             let now = DispatchTime.now().uptimeNanoseconds
             let trace = IORequestTrace(
@@ -1391,9 +2016,10 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     payloadBox: PayloadBox(payload),
                     options: options,
                     trace: initialTrace,
+                    captureInitialGeneration: false,
                     continuation: writeCont
                 ),
-                timeoutTask: prep.timeoutTask
+                timeoutHandle: prep.timeoutHandle
             )
             enqueuePrepared(entry, reservedBufferedBytes: prep.reservedBufferedBytes)
             return
@@ -1425,7 +2051,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                 trace: initialTrace,
                 continuation: continuation
             ),
-            timeoutTask: prep.timeoutTask
+            timeoutHandle: prep.timeoutHandle
         )
         enqueuePrepared(entry, reservedBufferedBytes: prep.reservedBufferedBytes)
     }
@@ -1447,6 +2073,82 @@ public actor BlockStorageEngine: BlockDeviceBackend {
 
         let reqID = allocateRequestID(correlated: correlatedRequestID)
         let entrySeq = allocateEntrySequence()
+
+        // Direct fast path: no timeout and immediately admissible (no pending/active writes or flushes).
+        if opts.timeout == nil,
+           !conflictsWithPreparing(ranges: .empty, isWriteLike: false, isFlush: true, entrySequence: entrySeq),
+           !conflictsWithQueuedAll(ranges: .empty, isWriteLike: false, isFlush: true),
+           !conflictsWithActive(ranges: .empty, isWriteLike: false, isFlush: true),
+           hasFastAdmissionBudget(isWriteLike: false, isFlush: true, bufferedBytes: 0, inFlightCostBytes: 0) {
+            let admittedNanos = max(receivedAt, DispatchTime.now().uptimeNanoseconds)
+            telemetry.recordSchedulerWait(
+                nanoseconds: admittedNanos &- receivedAt,
+                backpressure: false,
+                rangeConflict: false
+            )
+            var trace = IORequestTrace(
+                requestID: reqID,
+                entrySequence: entrySeq,
+                connectionGeneration: lastObservedBackendGeneration,
+                kind: .flush,
+                byteOffset: 0,
+                byteLength: 0,
+                fua: true,
+                frontendReceivedNanos: receivedAt,
+                schedulerAdmittedNanos: admittedNanos
+            )
+            registerActiveSlot(ActiveSlot(
+                entrySequence: entrySeq,
+                requestID: reqID,
+                ranges: .empty,
+                isWriteLike: false,
+                isFlush: true,
+                inFlightCostBytes: 0,
+                bufferedBytes: 0,
+                op: nil,
+                backendTask: nil,
+                timeoutHandle: 0,
+                abandonedByCaller: false
+            ))
+            trace.transportDispatchedNanos = max(admittedNanos, DispatchTime.now().uptimeNanoseconds)
+            do {
+                try Task.checkCancellation()
+                let currentGenBefore = await connectionGeneration
+                trace.connectionGeneration = currentGenBefore
+                try Task.checkCancellation()
+                try await backend.flush()
+                let currentGenAfter = await connectionGeneration
+                let doneAt = max(trace.transportDispatchedNanos, DispatchTime.now().uptimeNanoseconds)
+                if currentGenAfter != currentGenBefore {
+                    throw IOSchedulerError.staleConnectionGeneration(
+                        expected: currentGenBefore,
+                        actual: currentGenAfter
+                    )
+                }
+                try Task.checkCancellation()
+                trace.backendCompletedNanos = doneAt
+                trace.frontendRepliedNanos = doneAt
+                telemetry.recordSCSICompletion(
+                    kind: .flush,
+                    nanoseconds: trace.backendExecutionNanos
+                )
+                telemetry.recordRequestTrace(trace, updateDistributions: true)
+                finishActiveSlot(entrySequence: entrySeq)
+                return trace
+            } catch {
+                if config.enableReadCache {
+                    readCache.invalidateAll()
+                    telemetry.recordCacheInvalidation()
+                }
+                let failAt = max(trace.transportDispatchedNanos, DispatchTime.now().uptimeNanoseconds)
+                trace.backendCompletedNanos = failAt
+                trace.frontendRepliedNanos = failAt
+                telemetry.recordRequestTrace(trace, updateDistributions: true)
+                finishActiveSlot(entrySequence: entrySeq)
+                throw error
+            }
+        }
+
         let initialTrace = IORequestTrace(
             requestID: reqID,
             entrySequence: entrySeq,
@@ -1469,14 +2171,13 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     return
                 }
                 if let deadlineNanos, DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                    retireEntrySequence(entrySeq)
                     recordAbortedTrace(initialTrace)
                     continuation.resume(throwing: BlockDeviceError.operationTimedOut(timeoutLabel))
                     drainQueue()
                     return
                 }
-                let timeoutTask = opts.timeout.map {
-                    startTimeoutTask(entrySequence: entrySeq, timeout: $0, label: timeoutLabel)
-                }
+                let timeoutHandle = registerTimeout(entrySequence: entrySeq, timeout: opts.timeout, label: timeoutLabel)
                 preparingSlots[entrySeq] = PreparingSlot(
                     entrySequence: entrySeq,
                     requestID: reqID,
@@ -1487,14 +2188,14 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     rawLength: 0,
                     descriptors: [],
                     deadlineNanos: deadlineNanos,
-                    timeoutLabel: timeoutLabel,
+                    timeoutLabel: opts.timeout != nil ? timeoutLabel : nil,
                     initialTrace: initialTrace,
                     reservedBufferedBytes: 0,
                     resumeFailure: { error in
                         continuation.resume(throwing: error)
                     },
                     prepTask: nil,
-                    timeoutTask: timeoutTask
+                    timeoutHandle: timeoutHandle
                 )
                 let task = Task {
                     await self.prepareAndEnqueueFlush(
@@ -1567,7 +2268,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                 trace: initialTrace,
                 continuation: continuation
             ),
-            timeoutTask: prep.timeoutTask
+            timeoutHandle: prep.timeoutHandle
         )
         enqueuePrepared(entry, reservedBufferedBytes: prep.reservedBufferedBytes)
     }
@@ -1617,15 +2318,14 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     return
                 }
                 if let deadlineNanos, DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                    retireEntrySequence(entrySeq)
                     releaseBufferedBytes(descBufferedBytes)
                     recordAbortedTrace(initialTrace)
                     continuation.resume(throwing: BlockDeviceError.operationTimedOut(timeoutLabel))
                     drainQueue()
                     return
                 }
-                let timeoutTask = opts.timeout.map {
-                    startTimeoutTask(entrySequence: entrySeq, timeout: $0, label: timeoutLabel)
-                }
+                let timeoutHandle = registerTimeout(entrySequence: entrySeq, timeout: opts.timeout, label: timeoutLabel)
                 preparingSlots[entrySeq] = PreparingSlot(
                     entrySequence: entrySeq,
                     requestID: reqID,
@@ -1636,14 +2336,14 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     rawLength: 0,
                     descriptors: descriptors,
                     deadlineNanos: deadlineNanos,
-                    timeoutLabel: timeoutLabel,
+                    timeoutLabel: opts.timeout != nil ? timeoutLabel : nil,
                     initialTrace: initialTrace,
                     reservedBufferedBytes: descBufferedBytes,
                     resumeFailure: { error in
                         continuation.resume(throwing: error)
                     },
                     prepTask: nil,
-                    timeoutTask: timeoutTask
+                    timeoutHandle: timeoutHandle
                 )
                 let task = Task {
                     await self.prepareAndEnqueueUnmap(
@@ -1755,7 +2455,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                 trace: initialTrace,
                 continuation: continuation
             ),
-            timeoutTask: prep.timeoutTask
+            timeoutHandle: prep.timeoutHandle
         )
         enqueuePrepared(entry, reservedBufferedBytes: prep.reservedBufferedBytes)
     }
@@ -1828,7 +2528,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
             return
         }
         prep.payload = nil
-        prep.timeoutTask?.cancel()
+        cancelTimeout(prep.timeoutHandle)
         prep.prepTask?.cancel()
         releaseBufferedBytes(prep.reservedBufferedBytes)
         recordAbortedTrace(prep.initialTrace)
@@ -1868,7 +2568,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
     private func enqueuePrepared(_ entry: WaitQueueEntry, reservedBufferedBytes: Int) {
         if cancelledEntrySequences.remove(entry.entrySequence) != nil {
             retireEntrySequence(entry.entrySequence)
-            entry.timeoutTask?.cancel()
+            cancelTimeout(entry.timeoutHandle)
             releaseBufferedBytes(reservedBufferedBytes)
             recordAbortedTrace(entry.initialTrace)
             entry.resumeFailure(CancellationError())
@@ -1879,7 +2579,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         if let deadlineNanos = entry.deadlineNanos,
            DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
             retireEntrySequence(entry.entrySequence)
-            entry.timeoutTask?.cancel()
+            cancelTimeout(entry.timeoutHandle)
             releaseBufferedBytes(reservedBufferedBytes)
             recordAbortedTrace(entry.initialTrace)
             entry.resumeFailure(BlockDeviceError.operationTimedOut(entry.timeoutLabel))
@@ -1891,7 +2591,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         if delta > 0 {
             if (currentBufferedBytes + delta) > config.maxBufferedBytes {
                 retireEntrySequence(entry.entrySequence)
-                entry.timeoutTask?.cancel()
+                cancelTimeout(entry.timeoutHandle)
                 releaseBufferedBytes(reservedBufferedBytes)
                 telemetry.recordSchedulerWait(nanoseconds: 0, backpressure: true, rangeConflict: false)
                 entry.resumeFailure(
@@ -1908,8 +2608,12 @@ public actor BlockStorageEngine: BlockDeviceBackend {
             releaseBufferedBytes(-delta)
         }
 
-        let insertIdx = waitQueue.firstIndex { $0.entrySequence > entry.entrySequence } ?? waitQueue.endIndex
-        waitQueue.insert(entry, at: insertIdx)
+        if waitQueue.isEmpty || waitQueue[waitQueue.count - 1].entrySequence < entry.entrySequence {
+            waitQueue.append(entry)
+        } else {
+            let insertIdx = waitQueue.firstIndex { $0.entrySequence > entry.entrySequence } ?? waitQueue.endIndex
+            waitQueue.insert(entry, at: insertIdx)
+        }
         drainQueue()
     }
 
@@ -1917,7 +2621,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         if var prep = preparingSlots.removeValue(forKey: entrySequence) {
             retireEntrySequence(entrySequence)
             prep.payload = nil
-            prep.timeoutTask?.cancel()
+            cancelTimeout(prep.timeoutHandle)
             prep.prepTask?.cancel()
             releaseBufferedBytes(prep.reservedBufferedBytes)
             recordAbortedTrace(prep.initialTrace)
@@ -1929,7 +2633,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         if let qIdx = waitQueue.firstIndex(where: { $0.entrySequence == entrySequence }) {
             retireEntrySequence(entrySequence)
             let removed = waitQueue.remove(at: qIdx)
-            removed.timeoutTask?.cancel()
+            cancelTimeout(removed.timeoutHandle)
             releaseBufferedBytes(removed.bufferedBytes)
             recordAbortedTrace(removed.initialTrace)
             removed.resumeFailure(CancellationError())
@@ -1940,8 +2644,8 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         if var slot = activeSlots[entrySequence] {
             guard !slot.abandonedByCaller else { return }
             slot.abandonedByCaller = true
-            slot.timeoutTask?.cancel()
-            slot.timeoutTask = nil
+            cancelTimeout(slot.timeoutHandle)
+            slot.timeoutHandle = 0
             slot.backendTask?.cancel()
             if case .rmw(_, _, let payloadBox, _, _, _) = slot.op {
                 _ = payloadBox.take()
@@ -1962,7 +2666,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         if var prep = preparingSlots.removeValue(forKey: entrySequence) {
             retireEntrySequence(entrySequence)
             prep.payload = nil
-            prep.timeoutTask?.cancel()
+            cancelTimeout(prep.timeoutHandle)
             prep.prepTask?.cancel()
             releaseBufferedBytes(prep.reservedBufferedBytes)
             recordAbortedTrace(prep.initialTrace)
@@ -1974,7 +2678,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         if let qIdx = waitQueue.firstIndex(where: { $0.entrySequence == entrySequence }) {
             retireEntrySequence(entrySequence)
             let removed = waitQueue.remove(at: qIdx)
-            removed.timeoutTask?.cancel()
+            cancelTimeout(removed.timeoutHandle)
             releaseBufferedBytes(removed.bufferedBytes)
             recordAbortedTrace(removed.initialTrace)
             removed.resumeFailure(timeoutErr)
@@ -1985,8 +2689,8 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         if var slot = activeSlots[entrySequence] {
             guard !slot.abandonedByCaller else { return }
             slot.abandonedByCaller = true
-            slot.timeoutTask?.cancel()
-            slot.timeoutTask = nil
+            cancelTimeout(slot.timeoutHandle)
+            slot.timeoutHandle = 0
             slot.backendTask?.cancel()
             if case .rmw(_, _, let payloadBox, _, _, _) = slot.op {
                 _ = payloadBox.take()
@@ -2005,24 +2709,36 @@ public actor BlockStorageEngine: BlockDeviceBackend {
             return
         }
         let bs = cachedBlockSize
-        for range in slot.ranges {
+        let bs64 = UInt64(bs)
+        switch slot.ranges {
+        case .empty:
+            break
+        case .single(let range):
             readCache.invalidate(
-                offset: range.startLBA * UInt64(bs),
+                offset: range.startLBA &* bs64,
                 length: Int(range.blockCount) * bs
             )
+        case .multiple(let ranges):
+            for range in ranges {
+                readCache.invalidate(
+                    offset: range.startLBA &* bs64,
+                    length: Int(range.blockCount) * bs
+                )
+            }
         }
         telemetry.recordCacheInvalidation()
     }
 
     private func resumeActiveSlotFailure(_ slot: ActiveSlot, error: any Error) {
+        guard let op = slot.op else { return }
         let now = DispatchTime.now().uptimeNanoseconds
-        switch slot.op {
+        switch op {
         case .read(_, _, _, _, var trace, let cont):
             trace.backendCompletedNanos = now
             trace.frontendRepliedNanos = now
             telemetry.recordRequestTrace(trace, updateDistributions: true)
             cont.resume(throwing: error)
-        case .write(_, _, _, _, var trace, let cont):
+        case .write(_, _, _, _, var trace, _, let cont):
             trace.backendCompletedNanos = now
             trace.frontendRepliedNanos = now
             telemetry.recordRequestTrace(trace, updateDistributions: true)
@@ -2045,18 +2761,24 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         }
     }
 
-    private func hasAdmissionBudget(for candidate: WaitQueueEntry) -> Bool {
+    @inline(__always)
+    private func hasFastAdmissionBudget(
+        isWriteLike: Bool,
+        isFlush: Bool,
+        bufferedBytes: Int,
+        inFlightCostBytes: Int
+    ) -> Bool {
         if let rawReadCap = config.maxInFlightReadRequests {
             let writeCap = max(1, config.maxInFlightRequests)
             let readCap = max(1, rawReadCap)
             if currentInFlightRequests >= (writeCap + readCap) {
                 return false
             }
-            if candidate.isWriteLike {
+            if isWriteLike {
                 if currentInFlightWriteRequests >= writeCap {
                     return false
                 }
-            } else if !candidate.isFlush {
+            } else if !isFlush {
                 if currentInFlightReadRequests >= readCap {
                     return false
                 }
@@ -2064,80 +2786,93 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         } else if currentInFlightRequests >= config.maxInFlightRequests {
             return false
         }
-        if candidate.isWriteLike {
+        if isWriteLike {
             let writeByteLimit = effectiveMaxWriteBytes
-            if candidate.inFlightCostBytes > writeByteLimit {
+            if inFlightCostBytes > writeByteLimit {
                 return false
             }
-            if (currentInFlightWriteBytes + candidate.inFlightCostBytes) > writeByteLimit {
+            if (currentInFlightWriteBytes + inFlightCostBytes) > writeByteLimit {
                 return false
             }
         }
-        if candidate.inFlightCostBytes > config.maxInFlightBytes {
+        if inFlightCostBytes > config.maxInFlightBytes {
             return false
         }
-        if candidate.bufferedBytes > config.maxBufferedBytes {
+        if bufferedBytes > config.maxBufferedBytes {
             return false
         }
-        if (currentInFlightBytes + candidate.inFlightCostBytes) > config.maxInFlightBytes {
+        if (currentInFlightBytes + inFlightCostBytes) > config.maxInFlightBytes {
             return false
         }
-        let activeBuffered = activeSlots.values.reduce(0) { $0 + $1.bufferedBytes }
-        if (activeBuffered + candidate.bufferedBytes) > config.maxBufferedBytes {
+        if (currentActiveBufferedBytes + bufferedBytes) > config.maxBufferedBytes {
             return false
         }
         return true
     }
 
-    private static func rangesOverlap(_ a: [LBARange], _ b: [LBARange]) -> Bool {
-        for ra in a {
-            for rb in b where ra.overlaps(rb) {
-                return true
-            }
-        }
-        return false
+    @inline(__always)
+    private func hasAdmissionBudget(for candidate: WaitQueueEntry) -> Bool {
+        hasFastAdmissionBudget(
+            isWriteLike: candidate.isWriteLike,
+            isFlush: candidate.isFlush,
+            bufferedBytes: candidate.bufferedBytes,
+            inFlightCostBytes: candidate.inFlightCostBytes
+        )
     }
 
-    private func preparingLBARanges(for prep: PreparingSlot) -> [LBARange]? {
+    private func preparingInlineRanges(for prep: PreparingSlot) -> InlineLBARanges? {
         if prep.isFlush {
-            return []
+            return .empty
         }
         if !prep.descriptors.isEmpty {
-            return prep.descriptors.compactMap { desc in
+            let ranges = prep.descriptors.compactMap { desc in
                 desc.blockCount > 0 ? LBARange(startLBA: desc.lba, blockCount: desc.blockCount) : nil
             }
+            return ranges.isEmpty ? .empty : .multiple(ranges)
         }
         guard geometryLoaded, cachedBlockSize > 0 else {
             return nil
         }
         guard prep.rawLength > 0 else {
-            return []
+            return .empty
         }
-        let bs = UInt64(cachedBlockSize)
-        let startLBA = prep.rawOffset / bs
+        let startLBA: UInt64
+        let lastLBA: UInt64
         let (rawLastByte, overflow) = prep.rawOffset.addingReportingOverflow(UInt64(prep.rawLength - 1))
         let lastByte = overflow ? UInt64.max : rawLastByte
-        let lastLBA = lastByte / bs
-        let span = lastLBA - startLBA
+        if cachedBlockSizeIsPow2 {
+            startLBA = prep.rawOffset >> cachedBlockSizeShift
+            lastLBA = lastByte >> cachedBlockSizeShift
+        } else {
+            let bs = cachedBlockSizeU64
+            startLBA = prep.rawOffset / bs
+            lastLBA = lastByte / bs
+        }
+        let span = lastLBA &- startLBA
         let blocks = span >= UInt64(UInt32.max) ? UInt32.max : UInt32(span + 1)
-        return [LBARange(startLBA: startLBA, blockCount: blocks)]
+        return .single(LBARange(startLBA: startLBA, blockCount: blocks))
     }
 
-    private func conflictsWithPreparing(_ candidate: WaitQueueEntry) -> Bool {
+    @inline(__always)
+    private func conflictsWithPreparing(
+        ranges cRanges: InlineLBARanges,
+        isWriteLike cWrite: Bool,
+        isFlush cFlush: Bool,
+        entrySequence: UInt64
+    ) -> Bool {
         guard !preparingSlots.isEmpty else { return false }
-        let cRanges = candidate.lbaRanges
-        for prep in preparingSlots.values where prep.entrySequence < candidate.entrySequence {
-            if candidate.isFlush && (prep.isWriteLike || prep.isFlush) {
+        for prep in preparingSlots.values where prep.entrySequence < entrySequence {
+            if cFlush && (prep.isWriteLike || prep.isFlush) {
                 return true
             }
-            if candidate.isWriteLike && prep.isFlush {
+            if cWrite && prep.isFlush {
                 return true
             }
-            if candidate.isWriteLike || prep.isWriteLike {
-                guard let pRanges = preparingLBARanges(for: prep) else {
+            if cWrite || prep.isWriteLike {
+                guard let pRanges = preparingInlineRanges(for: prep) else {
                     return true
                 }
-                if !cRanges.isEmpty && !pRanges.isEmpty && Self.rangesOverlap(cRanges, pRanges) {
+                if !cRanges.isEmpty && !pRanges.isEmpty && cRanges.overlaps(pRanges) {
                     return true
                 }
             }
@@ -2145,18 +2880,66 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         return false
     }
 
-    private func conflictsWithActive(_ candidate: WaitQueueEntry) -> Bool {
-        if candidate.isFlush {
-            return activeSlots.values.contains { $0.isWriteLike || $0.isFlush }
+    @inline(__always)
+    private func conflictsWithPreparing(_ candidate: WaitQueueEntry) -> Bool {
+        conflictsWithPreparing(
+            ranges: candidate.inlineRanges,
+            isWriteLike: candidate.isWriteLike,
+            isFlush: candidate.isFlush,
+            entrySequence: candidate.entrySequence
+        )
+    }
+
+    @inline(__always)
+    private func conflictsWithActive(
+        ranges cRanges: InlineLBARanges,
+        isWriteLike cWrite: Bool,
+        isFlush cFlush: Bool
+    ) -> Bool {
+        if activeSlots.isEmpty { return false }
+        if cFlush {
+            return activeWriteLikeCount > 0 || activeFlushCount > 0
         }
-        if candidate.isWriteLike && activeSlots.values.contains(where: \.isFlush) {
+        if cWrite && activeFlushCount > 0 {
             return true
         }
-        let cRanges = candidate.lbaRanges
+        if !cWrite && activeWriteLikeCount == 0 {
+            return false
+        }
         guard !cRanges.isEmpty else { return false }
         for active in activeSlots.values {
-            guard !active.ranges.isEmpty else { continue }
-            if Self.rangesOverlap(cRanges, active.ranges) && (candidate.isWriteLike || active.isWriteLike) {
+            if !cWrite && !active.isWriteLike { continue }
+            if cRanges.overlaps(active.ranges) {
+                return true
+            }
+        }
+        return false
+    }
+
+    @inline(__always)
+    private func conflictsWithActive(_ candidate: WaitQueueEntry) -> Bool {
+        conflictsWithActive(
+            ranges: candidate.inlineRanges,
+            isWriteLike: candidate.isWriteLike,
+            isFlush: candidate.isFlush
+        )
+    }
+
+    @inline(__always)
+    private func conflictsWithQueuedAll(
+        ranges cRanges: InlineLBARanges,
+        isWriteLike cWrite: Bool,
+        isFlush cFlush: Bool
+    ) -> Bool {
+        guard !waitQueue.isEmpty else { return false }
+        for earlier in waitQueue {
+            if cFlush && (earlier.isWriteLike || earlier.isFlush) {
+                return true
+            }
+            if cWrite && earlier.isFlush {
+                return true
+            }
+            if (cWrite || earlier.isWriteLike) && !cRanges.isEmpty && cRanges.overlaps(earlier.inlineRanges) {
                 return true
             }
         }
@@ -2165,47 +2948,87 @@ public actor BlockStorageEngine: BlockDeviceBackend {
 
     private func conflictsWithEarlierQueued(_ candidate: WaitQueueEntry, beforeIndex index: Int) -> Bool {
         guard index > 0 else { return false }
-        let cRanges = candidate.lbaRanges
+        let cWrite = candidate.isWriteLike
+        let cFlush = candidate.isFlush
+        let cRanges = candidate.inlineRanges
         for i in 0..<index {
             let earlier = waitQueue[i]
-            if candidate.isFlush && (earlier.isWriteLike || earlier.isFlush) {
+            if cFlush && (earlier.isWriteLike || earlier.isFlush) {
                 return true
             }
-            if candidate.isWriteLike && earlier.isFlush {
+            if cWrite && earlier.isFlush {
                 return true
             }
-            let eRanges = earlier.lbaRanges
-            if !cRanges.isEmpty && !eRanges.isEmpty &&
-               Self.rangesOverlap(cRanges, eRanges) &&
-               (candidate.isWriteLike || earlier.isWriteLike) {
+            if (cWrite || earlier.isWriteLike) && !cRanges.isEmpty && cRanges.overlaps(earlier.inlineRanges) {
                 return true
             }
         }
         return false
     }
 
+    @inline(__always)
+    private func registerActiveSlot(_ slot: ActiveSlot) {
+        currentInFlightRequests += 1
+        if slot.isWriteLike {
+            currentInFlightWriteRequests += 1
+            currentInFlightWriteBytes += slot.inFlightCostBytes
+            activeWriteLikeCount += 1
+        } else if slot.isFlush {
+            activeFlushCount += 1
+        } else {
+            currentInFlightReadRequests += 1
+        }
+        currentInFlightBytes += slot.inFlightCostBytes
+        currentActiveBufferedBytes += slot.bufferedBytes
+        telemetry.enterInFlight(commands: 1, bytes: slot.inFlightCostBytes)
+        activeSlots[slot.entrySequence] = slot
+    }
+
     private func drainQueue() {
+        if waitQueue.isEmpty { return }
         var idx = 0
+        var earlierWriteLike = 0
+        var earlierFlush = 0
         while idx < waitQueue.count {
             let candidate = waitQueue[idx]
             if let deadlineNanos = candidate.deadlineNanos,
                DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
                 let expired = waitQueue.remove(at: idx)
-                expired.timeoutTask?.cancel()
+                retireEntrySequence(expired.entrySequence)
+                cancelTimeout(expired.timeoutHandle)
                 releaseBufferedBytes(expired.bufferedBytes)
                 recordAbortedTrace(expired.initialTrace)
                 expired.resumeFailure(BlockDeviceError.operationTimedOut(expired.timeoutLabel))
                 continue
             }
-            if conflictsWithPreparing(candidate) ||
-               conflictsWithEarlierQueued(candidate, beforeIndex: idx) ||
-               conflictsWithActive(candidate) {
-                waitQueue[idx].experiencedRangeConflict = true
+            let cWrite = candidate.isWriteLike
+            let cFlush = candidate.isFlush
+
+            if !hasAdmissionBudget(for: candidate) {
+                waitQueue[idx].experiencedBackpressure = true
+                if cWrite { earlierWriteLike += 1 }
+                if cFlush { earlierFlush += 1 }
                 idx += 1
                 continue
             }
-            if !hasAdmissionBudget(for: candidate) {
-                waitQueue[idx].experiencedBackpressure = true
+
+            let earlierConflict: Bool
+            if idx == 0 {
+                earlierConflict = false
+            } else if cFlush {
+                earlierConflict = (earlierWriteLike > 0 || earlierFlush > 0)
+            } else if cWrite && earlierFlush > 0 {
+                earlierConflict = true
+            } else if !cWrite && earlierWriteLike == 0 {
+                earlierConflict = false
+            } else {
+                earlierConflict = conflictsWithEarlierQueued(candidate, beforeIndex: idx)
+            }
+
+            if conflictsWithPreparing(candidate) || earlierConflict || conflictsWithActive(candidate) {
+                waitQueue[idx].experiencedRangeConflict = true
+                if cWrite { earlierWriteLike += 1 }
+                if cFlush { earlierFlush += 1 }
                 idx += 1
                 continue
             }
@@ -2224,59 +3047,57 @@ public actor BlockStorageEngine: BlockDeviceBackend {
             var slot = ActiveSlot(
                 entrySequence: admitted.entrySequence,
                 requestID: admitted.requestID,
-                ranges: admitted.lbaRanges,
+                ranges: admitted.inlineRanges,
                 isWriteLike: admitted.isWriteLike,
                 isFlush: admitted.isFlush,
                 inFlightCostBytes: admitted.inFlightCostBytes,
                 bufferedBytes: admitted.bufferedBytes,
                 op: admitted.op,
                 backendTask: nil,
-                timeoutTask: admitted.timeoutTask,
+                timeoutHandle: admitted.timeoutHandle,
                 abandonedByCaller: false
             )
-            currentInFlightRequests += 1
-            if admitted.isWriteLike {
-                currentInFlightWriteRequests += 1
-                currentInFlightWriteBytes += admitted.inFlightCostBytes
-            } else if !admitted.isFlush {
-                currentInFlightReadRequests += 1
-            }
-            currentInFlightBytes += admitted.inFlightCostBytes
-            telemetry.enterInFlight(commands: 1, bytes: admitted.inFlightCostBytes)
             slot.backendTask = dispatchAdmitted(admitted, admittedNanos: admittedNanos)
-            activeSlots[admitted.entrySequence] = slot
+            registerActiveSlot(slot)
         }
     }
 
     private func finishActiveSlot(entrySequence: UInt64) {
         retireEntrySequence(entrySequence)
         if let removed = activeSlots.removeValue(forKey: entrySequence) {
-            removed.timeoutTask?.cancel()
-            switch removed.op {
-            case .write(_, _, let box, _, _, _):
-                _ = box.take()
-            case .rmw(_, _, let box, _, _, _):
-                _ = box.take()
-            case .read, .flush, .unmap:
-                break
+            cancelTimeout(removed.timeoutHandle)
+            if let op = removed.op {
+                switch op {
+                case .write(_, _, let box, _, _, _, _):
+                    _ = box.take()
+                case .rmw(_, _, let box, _, _, _):
+                    _ = box.take()
+                case .read, .flush, .unmap:
+                    break
+                }
             }
             currentInFlightRequests = max(0, currentInFlightRequests - 1)
             if removed.isWriteLike {
                 currentInFlightWriteRequests = max(0, currentInFlightWriteRequests - 1)
                 currentInFlightWriteBytes = max(0, currentInFlightWriteBytes - removed.inFlightCostBytes)
-            } else if !removed.isFlush {
+                activeWriteLikeCount = max(0, activeWriteLikeCount - 1)
+            } else if removed.isFlush {
+                activeFlushCount = max(0, activeFlushCount - 1)
+            } else {
                 currentInFlightReadRequests = max(0, currentInFlightReadRequests - 1)
             }
             currentInFlightBytes = max(0, currentInFlightBytes - removed.inFlightCostBytes)
+            currentActiveBufferedBytes = max(0, currentActiveBufferedBytes - removed.bufferedBytes)
             currentBufferedBytes = max(0, currentBufferedBytes - removed.bufferedBytes)
             telemetry.leaveInFlight(commands: 1, bytes: removed.inFlightCostBytes)
         }
-        drainQueue()
+        if !waitQueue.isEmpty {
+            drainQueue()
+        }
     }
 
     private func dispatchAdmitted(_ entry: WaitQueueEntry, admittedNanos: UInt64) -> Task<Void, Never> {
         let deadlineNanos = entry.deadlineNanos
-        let timeoutLabel = entry.timeoutLabel
         switch entry.op {
         case .read(_, let offset, let length, let options, var trace, let continuation):
             trace.schedulerAdmittedNanos = admittedNanos
@@ -2287,13 +3108,13 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     length: length,
                     options: options,
                     deadlineNanos: deadlineNanos,
-                    timeoutLabel: timeoutLabel,
+                    timeoutLabel: .read(offset: offset, length: length),
                     trace: trace,
                     continuation: continuation
                 )
             }
 
-        case .write(_, let offset, let payloadBox, let options, var trace, let continuation):
+        case .write(_, let offset, let payloadBox, let options, var trace, let captureInitialGen, let continuation):
             trace.schedulerAdmittedNanos = admittedNanos
             return Task {
                 await executeAdmittedWrite(
@@ -2302,14 +3123,16 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     payloadBox: payloadBox,
                     options: options,
                     deadlineNanos: deadlineNanos,
-                    timeoutLabel: timeoutLabel,
+                    timeoutLabel: .write(offset: offset, length: payloadBox.byteCount),
                     trace: trace,
+                    captureInitialGeneration: captureInitialGen,
                     continuation: continuation
                 )
             }
 
         case .rmw(_, let offset, let payloadBox, let options, var trace, let continuation):
             trace.schedulerAdmittedNanos = admittedNanos
+            let timeoutLabel = deadlineNanos != nil ? entry.timeoutLabel : ""
             return Task {
                 await executeAdmittedRMW(
                     entrySequence: entry.entrySequence,
@@ -2330,7 +3153,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     entrySequence: entry.entrySequence,
                     options: options,
                     deadlineNanos: deadlineNanos,
-                    timeoutLabel: timeoutLabel,
+                    timeoutLabel: "flush",
                     trace: trace,
                     continuation: continuation
                 )
@@ -2338,6 +3161,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
 
         case .unmap(_, let descriptors, let options, var trace, let continuation):
             trace.schedulerAdmittedNanos = admittedNanos
+            let timeoutLabel = deadlineNanos != nil ? entry.timeoutLabel : ""
             return Task {
                 await executeAdmittedUnmap(
                     entrySequence: entry.entrySequence,
@@ -2352,24 +3176,18 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         }
     }
 
-    private func executeAdmittedRead(
+    private func executeAdmittedReadDirect(
         entrySequence: UInt64,
         offset: UInt64,
         length: Int,
         options: IOPersistenceOptions,
-        deadlineNanos: UInt64?,
-        timeoutLabel: String,
-        trace: IORequestTrace,
-        continuation: OnceContinuation<(Data, IORequestTrace)>
-    ) async {
+        trace: IORequestTrace
+    ) async throws -> (Data, IORequestTrace) {
         var trace = trace
-        trace.transportDispatchedNanos = DispatchTime.now().uptimeNanoseconds
-        let result: Result<(Data, IORequestTrace), any Error>
+        trace.transportDispatchedNanos = max(trace.schedulerAdmittedNanos, DispatchTime.now().uptimeNanoseconds)
         do {
-            try Self.checkDeadline(deadlineNanos, label: timeoutLabel)
             try Task.checkCancellation()
             let (currentGenBefore, cacheGenBefore) = await effectiveGenerations()
-            try Self.checkDeadline(deadlineNanos, label: timeoutLabel)
             try Task.checkCancellation()
             trace.connectionGeneration = currentGenBefore
             let allowCache = config.enableReadCache && !options.bypassReadCache && !options.forceUnitAccess
@@ -2380,11 +3198,115 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                    generation: cacheGenBefore,
                    deviceIdentity: deviceIdentity
                ) {
-                let now = DispatchTime.now().uptimeNanoseconds
-                try Self.checkDeadline(deadlineNanos, label: timeoutLabel, now: now)
+                let now = max(trace.transportDispatchedNanos, DispatchTime.now().uptimeNanoseconds)
+                try Task.checkCancellation()
+                telemetry.recordCacheLookup(hit: true)
+                trace.backendCompletedNanos = now
+                trace.frontendRepliedNanos = now
+                telemetry.recordRequestTrace(trace, updateDistributions: true)
+                finishActiveSlot(entrySequence: entrySequence)
+                return (cached, trace)
+            }
+            if allowCache {
+                telemetry.recordCacheLookup(hit: false)
+            }
+            var readGenBefore = currentGenBefore
+            var readCacheGenBefore = cacheGenBefore
+            var data = try await backend.read(offset: offset, length: length, options: options)
+            var (currentGenAfter, cacheGenAfter) = await effectiveGenerations()
+            if currentGenAfter != readGenBefore || cacheGenAfter != readCacheGenBefore {
+                data = Data()
+                readCache.invalidateAll(newGeneration: cacheGenAfter)
+                telemetry.recordCacheInvalidation()
+                try Task.checkCancellation()
+                readGenBefore = currentGenAfter
+                readCacheGenBefore = cacheGenAfter
+                data = try await backend.read(offset: offset, length: length, options: options)
+                (currentGenAfter, cacheGenAfter) = await effectiveGenerations()
+                if currentGenAfter != readGenBefore || cacheGenAfter != readCacheGenBefore {
+                    data = Data()
+                    readCache.invalidateAll(newGeneration: cacheGenAfter)
+                    telemetry.recordCacheInvalidation()
+                    throw IOSchedulerError.staleConnectionGeneration(
+                        expected: readGenBefore,
+                        actual: currentGenAfter
+                    )
+                }
+            }
+            trace.connectionGeneration = currentGenAfter
+            let doneAt = max(trace.transportDispatchedNanos, DispatchTime.now().uptimeNanoseconds)
+            try Task.checkCancellation()
+            if allowCache {
+                readCache.populate(
+                    offset: offset,
+                    data: data,
+                    generation: cacheGenAfter,
+                    deviceIdentity: deviceIdentity
+                )
+            }
+            trace.backendCompletedNanos = doneAt
+            trace.frontendRepliedNanos = doneAt
+            telemetry.recordSCSICompletion(
+                kind: .read,
+                nanoseconds: trace.backendExecutionNanos
+            )
+            telemetry.recordRequestTrace(trace, updateDistributions: true)
+            finishActiveSlot(entrySequence: entrySequence)
+            return (data, trace)
+        } catch {
+            let failAt = max(trace.transportDispatchedNanos, DispatchTime.now().uptimeNanoseconds)
+            trace.backendCompletedNanos = failAt
+            trace.frontendRepliedNanos = failAt
+            telemetry.recordRequestTrace(trace, updateDistributions: true)
+            finishActiveSlot(entrySequence: entrySequence)
+            throw error
+        }
+    }
+
+    @inline(__always)
+    private static func checkDeadlineLazy(
+        _ deadlineNanos: UInt64?,
+        label: LazyTimeoutLabel,
+        now: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) throws {
+        if let deadlineNanos, now >= deadlineNanos {
+            throw BlockDeviceError.operationTimedOut(label.format())
+        }
+    }
+
+    private func executeAdmittedRead(
+        entrySequence: UInt64,
+        offset: UInt64,
+        length: Int,
+        options: IOPersistenceOptions,
+        deadlineNanos: UInt64?,
+        timeoutLabel: LazyTimeoutLabel,
+        trace: IORequestTrace,
+        continuation: OnceContinuation<(Data, IORequestTrace)>
+    ) async {
+        var trace = trace
+        trace.transportDispatchedNanos = max(trace.schedulerAdmittedNanos, DispatchTime.now().uptimeNanoseconds)
+        let result: Result<(Data, IORequestTrace), any Error>
+        do {
+            try Self.checkDeadlineLazy(deadlineNanos, label: timeoutLabel)
+            try Task.checkCancellation()
+            let (currentGenBefore, cacheGenBefore) = await effectiveGenerations()
+            try Self.checkDeadlineLazy(deadlineNanos, label: timeoutLabel)
+            try Task.checkCancellation()
+            trace.connectionGeneration = currentGenBefore
+            let allowCache = config.enableReadCache && !options.bypassReadCache && !options.forceUnitAccess
+            if allowCache,
+               let cached = readCache.lookup(
+                   offset: offset,
+                   length: length,
+                   generation: cacheGenBefore,
+                   deviceIdentity: deviceIdentity
+               ) {
+                let now = max(trace.transportDispatchedNanos, DispatchTime.now().uptimeNanoseconds)
+                try Self.checkDeadlineLazy(deadlineNanos, label: timeoutLabel, now: now)
                 try Task.checkCancellation()
                 guard !(activeSlots[entrySequence]?.abandonedByCaller ?? false) else {
-                    throw BlockDeviceError.operationTimedOut(timeoutLabel)
+                    throw BlockDeviceError.operationTimedOut(timeoutLabel.format())
                 }
                 telemetry.recordCacheLookup(hit: true)
                 trace.backendCompletedNanos = now
@@ -2394,7 +3316,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                 if allowCache {
                     telemetry.recordCacheLookup(hit: false)
                 }
-                try Self.checkDeadline(deadlineNanos, label: timeoutLabel)
+                try Self.checkDeadlineLazy(deadlineNanos, label: timeoutLabel)
                 var readGenBefore = currentGenBefore
                 var readCacheGenBefore = cacheGenBefore
                 var data = try await backend.read(offset: offset, length: length, options: options)
@@ -2405,7 +3327,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     data = Data()
                     readCache.invalidateAll(newGeneration: cacheGenAfter)
                     telemetry.recordCacheInvalidation()
-                    try Self.checkDeadline(deadlineNanos, label: timeoutLabel)
+                    try Self.checkDeadlineLazy(deadlineNanos, label: timeoutLabel)
                     try Task.checkCancellation()
                     readGenBefore = currentGenAfter
                     readCacheGenBefore = cacheGenAfter
@@ -2415,7 +3337,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                         data = Data()
                         readCache.invalidateAll(newGeneration: cacheGenAfter)
                         telemetry.recordCacheInvalidation()
-                        try Self.checkDeadline(deadlineNanos, label: timeoutLabel)
+                        try Self.checkDeadlineLazy(deadlineNanos, label: timeoutLabel)
                         throw IOSchedulerError.staleConnectionGeneration(
                             expected: readGenBefore,
                             actual: currentGenAfter
@@ -2423,12 +3345,12 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                     }
                 }
                 trace.connectionGeneration = currentGenAfter
-                let doneAt = DispatchTime.now().uptimeNanoseconds
+                let doneAt = max(trace.transportDispatchedNanos, DispatchTime.now().uptimeNanoseconds)
                 do {
-                    try Self.checkDeadline(deadlineNanos, label: timeoutLabel, now: doneAt)
+                    try Self.checkDeadlineLazy(deadlineNanos, label: timeoutLabel, now: doneAt)
                     try Task.checkCancellation()
                     guard !(activeSlots[entrySequence]?.abandonedByCaller ?? false) else {
-                        throw BlockDeviceError.operationTimedOut(timeoutLabel)
+                        throw BlockDeviceError.operationTimedOut(timeoutLabel.format())
                     }
                 } catch {
                     data = Data()
@@ -2451,7 +3373,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                 result = .success((data, trace))
             }
         } catch {
-            let failAt = DispatchTime.now().uptimeNanoseconds
+            let failAt = max(trace.transportDispatchedNanos, DispatchTime.now().uptimeNanoseconds)
             trace.backendCompletedNanos = failAt
             trace.frontendRepliedNanos = failAt
             result = .failure(error)
@@ -2466,30 +3388,89 @@ public actor BlockStorageEngine: BlockDeviceBackend {
         }
     }
 
+    private func executeAdmittedWriteDirect(
+        entrySequence: UInt64,
+        offset: UInt64,
+        data: Data,
+        options: IOPersistenceOptions,
+        trace: IORequestTrace
+    ) async throws -> IORequestTrace {
+        var trace = trace
+        trace.transportDispatchedNanos = max(trace.schedulerAdmittedNanos, DispatchTime.now().uptimeNanoseconds)
+        do {
+            try Task.checkCancellation()
+            let currentGenBefore = await connectionGeneration
+            trace.connectionGeneration = currentGenBefore
+            try Task.checkCancellation()
+            try await backend.write(offset: offset, data: data, options: options)
+            let (currentGenAfter, cacheGenAfter) = await effectiveGenerations()
+            let doneAt = max(trace.transportDispatchedNanos, DispatchTime.now().uptimeNanoseconds)
+            if currentGenAfter != currentGenBefore {
+                throw IOSchedulerError.staleConnectionGeneration(
+                    expected: currentGenBefore,
+                    actual: currentGenAfter
+                )
+            }
+            try Task.checkCancellation()
+            if config.enableReadCache {
+                readCache.populate(
+                    offset: offset,
+                    data: data,
+                    generation: cacheGenAfter,
+                    deviceIdentity: deviceIdentity
+                )
+            }
+            trace.backendCompletedNanos = doneAt
+            trace.frontendRepliedNanos = doneAt
+            telemetry.recordSCSICompletion(
+                kind: .write,
+                nanoseconds: trace.backendExecutionNanos,
+                fua: options.forceUnitAccess
+            )
+            telemetry.recordRequestTrace(trace, updateDistributions: true)
+            finishActiveSlot(entrySequence: entrySequence)
+            return trace
+        } catch {
+            if config.enableReadCache {
+                readCache.invalidate(offset: offset, length: data.count)
+                telemetry.recordCacheInvalidation()
+            }
+            let failAt = max(trace.transportDispatchedNanos, DispatchTime.now().uptimeNanoseconds)
+            trace.backendCompletedNanos = failAt
+            trace.frontendRepliedNanos = failAt
+            telemetry.recordRequestTrace(trace, updateDistributions: true)
+            finishActiveSlot(entrySequence: entrySequence)
+            throw error
+        }
+    }
+
     private func executeAdmittedWrite(
         entrySequence: UInt64,
         offset: UInt64,
         payloadBox: PayloadBox,
         options: IOPersistenceOptions,
         deadlineNanos: UInt64?,
-        timeoutLabel: String,
+        timeoutLabel: LazyTimeoutLabel,
         trace: IORequestTrace,
+        captureInitialGeneration: Bool,
         continuation: OnceContinuation<IORequestTrace>
     ) async {
         var trace = trace
-        trace.transportDispatchedNanos = DispatchTime.now().uptimeNanoseconds
+        trace.transportDispatchedNanos = max(trace.schedulerAdmittedNanos, DispatchTime.now().uptimeNanoseconds)
         let byteLength = payloadBox.byteCount
         let result: Result<IORequestTrace, any Error>
         do {
             do {
-                try Self.checkDeadline(deadlineNanos, label: timeoutLabel)
+                try Self.checkDeadlineLazy(deadlineNanos, label: timeoutLabel)
                 try Task.checkCancellation()
             } catch {
                 _ = payloadBox.take()
                 throw error
             }
             let currentGenBefore = await connectionGeneration
-            if currentGenBefore != trace.connectionGeneration {
+            if captureInitialGeneration {
+                trace.connectionGeneration = currentGenBefore
+            } else if currentGenBefore != trace.connectionGeneration {
                 _ = payloadBox.take()
                 throw IOSchedulerError.staleConnectionGeneration(
                     expected: trace.connectionGeneration,
@@ -2497,7 +3478,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
                 )
             }
             do {
-                try Self.checkDeadline(deadlineNanos, label: timeoutLabel)
+                try Self.checkDeadlineLazy(deadlineNanos, label: timeoutLabel)
                 try Task.checkCancellation()
             } catch {
                 _ = payloadBox.take()
@@ -2508,8 +3489,8 @@ public actor BlockStorageEngine: BlockDeviceBackend {
             }
             try await backend.write(offset: offset, data: data, options: options)
             let (currentGenAfter, cacheGenAfter) = await effectiveGenerations()
-            let doneAt = DispatchTime.now().uptimeNanoseconds
-            try Self.checkDeadline(deadlineNanos, label: timeoutLabel, now: doneAt)
+            let doneAt = max(trace.transportDispatchedNanos, DispatchTime.now().uptimeNanoseconds)
+            try Self.checkDeadlineLazy(deadlineNanos, label: timeoutLabel, now: doneAt)
             if currentGenAfter != trace.connectionGeneration {
                 throw IOSchedulerError.staleConnectionGeneration(
                     expected: trace.connectionGeneration,
@@ -2518,7 +3499,7 @@ public actor BlockStorageEngine: BlockDeviceBackend {
             }
             try Task.checkCancellation()
             guard !(activeSlots[entrySequence]?.abandonedByCaller ?? false) else {
-                throw BlockDeviceError.operationTimedOut(timeoutLabel)
+                throw BlockDeviceError.operationTimedOut(timeoutLabel.format())
             }
             if config.enableReadCache {
                 readCache.populate(

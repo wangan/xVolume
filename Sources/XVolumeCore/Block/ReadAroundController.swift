@@ -55,7 +55,95 @@ public struct ReadAroundController: Sendable {
     /// `ReadaheadDepthController`: an idle volume is steered by nothing.
     private static let idleCapNanos: UInt64 = 100_000_000
     /// Most recent second first.
-    private static let weights = [0.6, 0.3, 0.1]
+    private static let weights = (0.6, 0.3, 0.1)
+
+    /// Inline 7-word bitmask array (`sectors <= 64` guarantees `levels <= 7`).
+    /// Eliminates per-chunk heap `[UInt64]` allocations.
+    private struct LevelMasks: Sendable {
+        var m0: UInt64 = 0
+        var m1: UInt64 = 0
+        var m2: UInt64 = 0
+        var m3: UInt64 = 0
+        var m4: UInt64 = 0
+        var m5: UInt64 = 0
+        var m6: UInt64 = 0
+
+        @inline(__always)
+        subscript(level: Int) -> UInt64 {
+            get {
+                switch level {
+                case 0: return m0
+                case 1: return m1
+                case 2: return m2
+                case 3: return m3
+                case 4: return m4
+                case 5: return m5
+                default: return m6
+                }
+            }
+            set {
+                switch level {
+                case 0: m0 = newValue
+                case 1: m1 = newValue
+                case 2: m2 = newValue
+                case 3: m3 = newValue
+                case 4: m4 = newValue
+                case 5: m5 = newValue
+                default: m6 = newValue
+                }
+            }
+        }
+    }
+
+    /// Inline 7-element integer counters (`levels <= 7`), avoiding heap arrays per bucket.
+    private struct LevelCounts: Sendable {
+        var c0: Int = 0
+        var c1: Int = 0
+        var c2: Int = 0
+        var c3: Int = 0
+        var c4: Int = 0
+        var c5: Int = 0
+        var c6: Int = 0
+
+        @inline(__always)
+        subscript(level: Int) -> Int {
+            get {
+                switch level {
+                case 0: return c0
+                case 1: return c1
+                case 2: return c2
+                case 3: return c3
+                case 4: return c4
+                case 5: return c5
+                default: return c6
+                }
+            }
+            set {
+                switch level {
+                case 0: c0 = newValue
+                case 1: c1 = newValue
+                case 2: c2 = newValue
+                case 3: c3 = newValue
+                case 4: c4 = newValue
+                case 5: c5 = newValue
+                default: c6 = newValue
+                }
+            }
+        }
+    }
+
+    private struct GhostNode: Sendable {
+        var key: UInt64
+        var newer: Int
+        var older: Int
+        var masks: LevelMasks
+    }
+
+    private struct Bucket: Sendable {
+        var reads = 0
+        var trips = LevelCounts()
+        var sectors = LevelCounts()
+    }
 
     /// The finest unit: the resolution of a chunk's bitmaps.
     public let sectorBytes: Int
@@ -73,23 +161,24 @@ public struct ReadAroundController: Sendable {
     /// Exposed so tests can see the decision, which `unitBytes` alone hides.
     public private(set) var lastCosts: [Double]?
 
+    private let chunkU64: UInt64
+    private let sectorU64: UInt64
+    private let pow2Geometry: Bool
+    private let chunkMask: UInt64
+    private let sectorShift: Int
+
     private let ghostCapacity: Int
-    private var ghost = LRUOrder<UInt64>()
-    /// Per ghost chunk, per level: which groups of `1 << level` sectors that
-    /// unit would have fetched during the chunk's residency.
-    private var fetched: [UInt64: [UInt64]] = [:]
+    /// Combined ghost LRU + per-level fetched bitmasks in one slab:
+    /// 0 hash lookups on MRU repeat, 1 lookup on other resident chunks.
+    private var ghostIndex: [UInt64: Int] = [:]
+    private var ghostNodes: [GhostNode] = []
+    private var ghostFree: [Int] = []
+    private var ghostNewest: Int = -1
+    private var ghostOldest: Int = -1
 
-    private struct Bucket {
-        var reads = 0
-        var trips: [Int]
-        var sectors: [Int]
-        init(levels: Int) {
-            trips = Array(repeating: 0, count: levels)
-            sectors = Array(repeating: 0, count: levels)
-        }
-    }
-
-    private var buckets: [Bucket]
+    private var b0 = Bucket()
+    private var b1 = Bucket()
+    private var b2 = Bucket()
     private var activeNanos: UInt64 = 0
 
     /// nil when there is nothing to choose between: the chunk is one sector,
@@ -104,8 +193,13 @@ public struct ReadAroundController: Sendable {
         self.chunkBytes = chunkBytes
         self.levels = sectors.trailingZeroBitCount + 1
         self.unitBytes = chunkBytes
+        self.chunkU64 = UInt64(chunkBytes)
+        self.sectorU64 = UInt64(sectorBytes)
+        let isPow2 = sectorBytes.nonzeroBitCount == 1
+        self.pow2Geometry = isPow2
+        self.chunkMask = isPow2 ? (UInt64(chunkBytes) &- 1) : 0
+        self.sectorShift = isPow2 ? sectorBytes.trailingZeroBitCount : 0
         self.ghostCapacity = max(1, ghostChunks)
-        self.buckets = Array(repeating: Bucket(levels: levels), count: 3)
     }
 
     /// Start somewhere other than the whole chunk. A power-of-two multiple of
@@ -116,31 +210,125 @@ public struct ReadAroundController: Sendable {
         unitBytes = bytes
     }
 
+    @inline(__always)
+    private mutating func touchOrInsertGhost(_ key: UInt64) -> Int {
+        if ghostNewest >= 0, ghostNodes[ghostNewest].key == key {
+            return ghostNewest
+        }
+        if let idx = ghostIndex[key] {
+            let n = ghostNodes[idx].newer
+            let o = ghostNodes[idx].older
+            ghostNodes[n].older = o
+            if o >= 0 {
+                ghostNodes[o].newer = n
+            } else {
+                ghostOldest = n
+            }
+            ghostNodes[idx].newer = -1
+            ghostNodes[idx].older = ghostNewest
+            ghostNodes[ghostNewest].newer = idx
+            ghostNewest = idx
+            return idx
+        }
+        let idx: Int
+        if let recycled = ghostFree.popLast() {
+            idx = recycled
+            ghostNodes[idx] = GhostNode(key: key, newer: -1, older: ghostNewest, masks: LevelMasks())
+        } else {
+            idx = ghostNodes.count
+            ghostNodes.append(GhostNode(key: key, newer: -1, older: ghostNewest, masks: LevelMasks()))
+        }
+        ghostIndex[key] = idx
+        if ghostNewest >= 0 {
+            ghostNodes[ghostNewest].newer = idx
+        } else {
+            ghostOldest = idx
+        }
+        ghostNewest = idx
+        return idx
+    }
+
+    @inline(__always)
+    private mutating func evictExcessGhost() {
+        while ghostIndex.count > ghostCapacity, ghostOldest >= 0 {
+            let idx = ghostOldest
+            let key = ghostNodes[idx].key
+            ghostIndex.removeValue(forKey: key)
+            let n = ghostNodes[idx].newer
+            if n >= 0 {
+                ghostNodes[n].older = -1
+                ghostOldest = n
+            } else {
+                ghostNewest = -1
+                ghostOldest = -1
+            }
+            ghostNodes[idx].newer = -1
+            ghostNodes[idx].older = -1
+            ghostFree.append(idx)
+        }
+    }
+
     /// Play one read against every candidate unit. Call for reads the miss
     /// path could have had to serve — not for reads speculation answered,
     /// whose cost no read-around unit changes.
     public mutating func observe(offset: UInt64, length: Int) {
         guard length > 0 else { return }
-        let chunk = UInt64(chunkBytes)
-        let sector = UInt64(sectorBytes)
+        let chunk = chunkU64
         let end = offset &+ UInt64(length)
+        let firstChunk = pow2Geometry ? (offset & ~chunkMask) : ((offset / chunk) * chunk)
+        let chunkEnd = firstChunk &+ chunk
 
-        // The chunks this read touches, and the sectors it touches in each.
-        var touched: [(key: UInt64, first: Int, last: Int)] = []
-        var co = (offset / chunk) * chunk
+        // Fast path (~99% of reads): read stays inside a single chunk.
+        // Zero heap allocations and 0–1 dictionary lookup total.
+        if end <= chunkEnd {
+            let firstSector: Int
+            let lastSector: Int
+            if pow2Geometry {
+                firstSector = Int((offset &- firstChunk) >> sectorShift)
+                lastSector = Int((end &- 1 &- firstChunk) >> sectorShift)
+            } else {
+                firstSector = Int((offset &- firstChunk) / sectorU64)
+                lastSector = Int((end &- 1 &- firstChunk) / sectorU64)
+            }
+            let idx = touchOrInsertGhost(firstChunk)
+            var masks = ghostNodes[idx].masks
+            b0.reads += 1
+            for level in 0 ..< levels {
+                let g = Self.groups(first: firstSector >> level, last: lastSector >> level)
+                let cur = masks[level]
+                if (cur & g) != g {
+                    b0.trips[level] += 1
+                    b0.sectors[level] += g.nonzeroBitCount << level
+                    masks[level] = cur | g
+                }
+            }
+            ghostNodes[idx].masks = masks
+            evictExcessGhost()
+            return
+        }
+
+        // Multi-chunk read path: resolve chunk slab indices once, then score all levels
+        // using direct array indexing (zero dictionary lookups in the level loop).
+        var touched: [(idx: Int, first: Int, last: Int)] = []
+        var co = firstChunk
         while co < end {
             let s = max(offset, co)
             let e = min(end, co &+ chunk)
-            touched.append((co, Int((s - co) / sector), Int((e - 1 - co) / sector)))
+            let firstSec: Int
+            let lastSec: Int
+            if pow2Geometry {
+                firstSec = Int((s &- co) >> sectorShift)
+                lastSec = Int((e &- 1 &- co) >> sectorShift)
+            } else {
+                firstSec = Int((s &- co) / sectorU64)
+                lastSec = Int((e &- 1 &- co) / sectorU64)
+            }
+            let idx = touchOrInsertGhost(co)
+            touched.append((idx, firstSec, lastSec))
             co &+= chunk
         }
 
-        for t in touched {
-            if fetched[t.key] == nil { fetched[t.key] = Array(repeating: 0, count: levels) }
-            ghost.touch(t.key)
-        }
-
-        buckets[0].reads += 1
+        b0.reads += 1
         for level in 0 ..< levels {
             // A miss at this unit fetches the whole window — every group the
             // read touches, in every chunk — in one round trip, as the real
@@ -149,23 +337,20 @@ public struct ReadAroundController: Sendable {
             var groups = 0
             for t in touched {
                 let g = Self.groups(first: t.first >> level, last: t.last >> level)
-                if fetched[t.key]![level] & g != g { missed = true }
+                if (ghostNodes[t.idx].masks[level] & g) != g { missed = true }
                 groups += g.nonzeroBitCount
             }
             guard missed else { continue }
-            buckets[0].trips[level] += 1
-            buckets[0].sectors[level] += groups << level
+            b0.trips[level] += 1
+            b0.sectors[level] += groups << level
             for t in touched {
-                fetched[t.key]![level] |= Self.groups(first: t.first >> level, last: t.last >> level)
+                ghostNodes[t.idx].masks[level] |= Self.groups(first: t.first >> level, last: t.last >> level)
             }
         }
 
         // Only now, so a read wider than the ghost cannot evict its own chunks
         // before they are scored.
-        while ghost.count > ghostCapacity, let cold = ghost.oldest {
-            ghost.remove(cold)
-            fetched[cold] = nil
-        }
+        evictExcessGhost()
     }
 
     /// Feed the gap since the previous read. Rolls the window and re-decides
@@ -176,26 +361,30 @@ public struct ReadAroundController: Sendable {
         activeNanos &+= min(gap, Self.idleCapNanos)
         guard activeNanos >= Self.bucketNanos else { return false }
         activeNanos -= Self.bucketNanos
-        // Decide before rolling, while the second just finished is index 0
+        // Decide before rolling, while the second just finished is b0
         // and carries the heaviest weight.
         let changed = adjust()
-        buckets = [Bucket(levels: levels), buckets[0], buckets[1]]
+        b2 = b1
+        b1 = b0
+        b0 = Bucket()
         return changed
     }
 
     /// Weighted cost of each candidate unit over the window, in round trips;
     /// nil when the window holds too few reads to act on.
     public var costs: [Double]? {
-        let reads = buckets.reduce(0) { $0 + $1.reads }
+        let reads = b0.reads + b1.reads + b2.reads
         guard reads >= Self.minSamples else { return nil }
         let rate = Double(sectorBytes) / Double(Self.roundTripBytes)
-        return (0 ..< levels).map { level in
-            var cost = 0.0
-            for (i, b) in buckets.enumerated() {
-                cost += Self.weights[i] * (Double(b.trips[level]) + Double(b.sectors[level]) * rate)
-            }
-            return cost
+        var out: [Double] = []
+        out.reserveCapacity(levels)
+        for level in 0 ..< levels {
+            let c0 = Self.weights.0 * (Double(b0.trips[level]) + Double(b0.sectors[level]) * rate)
+            let c1 = Self.weights.1 * (Double(b1.trips[level]) + Double(b1.sectors[level]) * rate)
+            let c2 = Self.weights.2 * (Double(b2.trips[level]) + Double(b2.sectors[level]) * rate)
+            out.append(c0 + c1 + c2)
         }
+        return out
     }
 
     private mutating func adjust() -> Bool {
@@ -210,6 +399,7 @@ public struct ReadAroundController: Sendable {
     }
 
     /// Bits `first ... last` of a word, inclusive.
+    @inline(__always)
     private static func groups(first: Int, last: Int) -> UInt64 {
         let upper: UInt64 = last >= 63 ? .max : (UInt64(1) << UInt64(last + 1)) &- 1
         let lower: UInt64 = (UInt64(1) << UInt64(first)) &- 1

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A read cache of fixed-size, offset-aligned chunks over a block device,
 /// with gated speculation — what stands between a VM guest and a round trip
@@ -67,11 +68,46 @@ public final class PrefetchChunkCache: @unchecked Sendable {
         public var readAroundUnit = 0
     }
 
+    /// Waitable state allocated ONLY for pending speculative fetches.
+    /// Ready miss entries and promoted speculative entries never allocate or
+    /// lock an `NSCondition`.
+    private final class PendingState: @unchecked Sendable {
+        enum Outcome { case pending, ready(Data), failed }
+        private let cond = NSCondition()
+        private var outcome: Outcome = .pending
+
+        /// Called by the async completion — possibly long after this entry
+        /// was replaced in the map, in which case it fills an orphan nobody
+        /// will ever consult.
+        func fill(_ data: Data?) {
+            cond.lock()
+            outcome = data.map { .ready($0) } ?? .failed
+            cond.broadcast()
+            cond.unlock()
+        }
+
+        func snapshot() -> Outcome {
+            cond.lock()
+            let s = outcome
+            cond.unlock()
+            return s
+        }
+
+        func wait(timeout: TimeInterval) -> Outcome {
+            cond.lock()
+            if case .pending = outcome {
+                let deadline = Date(timeIntervalSinceNow: timeout)
+                while case .pending = outcome {
+                    if !cond.wait(until: deadline) { break }
+                }
+            }
+            let s = outcome
+            cond.unlock()
+            return s
+        }
+    }
+
     private final class Entry {
-        enum State { case pending, ready(Data), failed }
-        let cond = NSCondition()
-        /// Guarded by `cond`; `fill` is the only writer after init.
-        private(set) var state: State
         /// Where this entry's bytes begin, counted from its chunk's start.
         /// Speculation always covers a whole chunk (0); a miss fetched at a
         /// unit smaller than the chunk holds only part of one. Fixed for the
@@ -82,51 +118,47 @@ public final class PrefetchChunkCache: @unchecked Sendable {
         let speculative: Bool
         /// First-use flag, guarded by the cache's lock.
         var used = false
+        /// Ready bytes, guarded exclusively by the cache's lock. Mutated
+        /// in-place by `didWrite` via Swift Data CoW when uniquely referenced.
+        var readyData: Data?
+        /// Non-nil only while a speculative fetch is pending (until promoted
+        /// to `readyData` or `.failed` under the cache's lock).
+        var pending: PendingState?
 
         init(ready data: Data, lo: Int = 0) {
-            state = .ready(data)
             self.lo = lo
-            length = data.count
-            speculative = false
+            self.length = data.count
+            self.speculative = false
+            self.readyData = data
+            self.pending = nil
         }
 
         init(pendingSpeculativeOf length: Int) {
-            state = .pending
-            lo = 0
+            self.lo = 0
             self.length = length
-            speculative = true
+            self.speculative = true
+            self.readyData = nil
+            self.pending = PendingState()
         }
 
         /// Whether `[from, to)`, counted from the chunk's start, lies within
         /// this entry's bytes.
-        func covers(_ from: Int, _ to: Int) -> Bool { from >= lo && to <= lo + length }
-
-        /// Called by the async completion — possibly long after this entry
-        /// was replaced in the map, in which case it fills an orphan nobody
-        /// will ever consult.
-        func fill(_ data: Data?) {
-            cond.lock()
-            state = data.map { State.ready($0) } ?? .failed
-            cond.broadcast()
-            cond.unlock()
-        }
-
-        /// Swap a ready chunk's bytes for a patched copy (write-through).
-        /// A no-op in any other state: pending and failed entries are dropped
-        /// by the caller instead, because there is nothing valid to patch.
-        func replaceReady(_ data: Data) {
-            cond.lock()
-            if case .ready = state { state = .ready(data) }
-            cond.unlock()
-        }
-
-        var snapshot: State {
-            cond.lock(); defer { cond.unlock() }
-            return state
+        @inline(__always)
+        func covers(_ from: Int, _ to: Int) -> Bool {
+            from >= lo && to <= lo + length
         }
     }
 
+    private enum ResolvedState {
+        case ready(Data)
+        case pending(PendingState)
+        case failed
+    }
+
     private let chunkBytes: Int
+    private let chunkU64: UInt64
+    private let chunkIsPow2: Bool
+    private let chunkMask: UInt64
     private let capacity: UInt64
     private let maxCachedBytes: Int
     private let timeout: TimeInterval
@@ -137,7 +169,7 @@ public final class PrefetchChunkCache: @unchecked Sendable {
     /// quick and must never call back into the cache.
     private let onEvict: ((UInt64, Data) -> Void)?
 
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private var map: [UInt64: Entry] = [:]
     /// Recency over `map`'s keys, for eviction. Every key in `map` is in it.
     private var order = LRUOrder<UInt64>()
@@ -146,11 +178,11 @@ public final class PrefetchChunkCache: @unchecked Sendable {
     private var residentBytes = 0
     private var policy: ReadaheadPolicy
     private var statsStore = Stats()
-    /// Bumped by every `noteWrite`. A miss snapshots it before its fetch and
-    /// declines to cache the result if it changed — bytes fetched while a
-    /// write was landing may predate that write. The read still returns them;
-    /// nothing stale persists. Deliberately coarse (any write anywhere):
-    /// a fine-grained range check is how stale blocks get served.
+    /// Bumped by every `willWrite`/`didWrite`/`writeFailed`. A miss snapshots it
+    /// before its fetch and declines to cache the result if it changed — bytes
+    /// fetched while a write was landing may predate that write. The read still
+    /// returns them; nothing stale persists. Deliberately coarse (any write
+    /// anywhere): a fine-grained range check is how stale blocks get served.
     private var writeGeneration: UInt64 = 0
 
     public var stats: Stats {
@@ -190,6 +222,10 @@ public final class PrefetchChunkCache: @unchecked Sendable {
                 onEvict: ((UInt64, Data) -> Void)? = nil) {
         precondition(chunkBytes > 0)
         self.chunkBytes = chunkBytes
+        self.chunkU64 = UInt64(chunkBytes)
+        let pow2 = chunkBytes.nonzeroBitCount == 1
+        self.chunkIsPow2 = pow2
+        self.chunkMask = pow2 ? (UInt64(chunkBytes) &- 1) : 0
         self.capacity = capacity
         self.maxCachedBytes = maxCachedBytes
         self.policy = policy
@@ -214,9 +250,44 @@ public final class PrefetchChunkCache: @unchecked Sendable {
         statsStore.readAroundUnit = readAround?.unitBytes ?? chunkBytes
     }
 
+    @inline(__always)
+    private func alignDownChunk(_ v: UInt64) -> UInt64 {
+        chunkIsPow2 ? (v & ~chunkMask) : ((v / chunkU64) * chunkU64)
+    }
+
+    @inline(__always)
+    private func alignUpChunk(_ v: UInt64) -> UInt64 {
+        chunkIsPow2 ? ((v &+ chunkMask) & ~chunkMask) : (((v &+ chunkU64 &- 1) / chunkU64) * chunkU64)
+    }
+
+    /// Resolve `e`'s state under `lock`, promoting completed speculative
+    /// entries to `readyData` so all subsequent lookups/evictions/patches
+    /// bypass `PendingState`'s `NSCondition` completely.
+    @inline(__always)
+    private func resolveLocked(_ e: Entry) -> ResolvedState {
+        if let data = e.readyData {
+            return .ready(data)
+        }
+        guard let p = e.pending else {
+            return .failed
+        }
+        switch p.snapshot() {
+        case .ready(let data):
+            e.readyData = data
+            e.pending = nil
+            return .ready(data)
+        case .failed:
+            e.pending = nil
+            return .failed
+        case .pending:
+            return .pending(p)
+        }
+    }
+
     /// Called under `lock` at the top of every read: the controllers' clock is
     /// the read stream itself, so an idle volume schedules nothing and is
     /// steered by nothing. This is why there is no timer anywhere here.
+    @inline(__always)
     private func noteReadLocked() {
         guard depthController != nil || readAround != nil else { return }
         let now = clock()
@@ -232,8 +303,9 @@ public final class PrefetchChunkCache: @unchecked Sendable {
     }
 
     /// The length of the chunk at `key`: the chunk size, or less for the last.
+    @inline(__always)
     private func fullLength(_ key: UInt64) -> Int {
-        Int(min(UInt64(chunkBytes), capacity - key))
+        Int(min(chunkU64, capacity &- key))
     }
 
     /// Serve `[offset, offset+length)`, from cache when the covering chunks
@@ -241,132 +313,324 @@ public final class PrefetchChunkCache: @unchecked Sendable {
     /// request widened to the read-around unit when they do not.
     public func read(offset: UInt64, length: Int) throws -> Data {
         guard length > 0, offset < capacity else { return Data() }
-        let chunk = UInt64(chunkBytes)
+        let chunk = chunkU64
         let end = min(offset &+ UInt64(length), capacity)
-        let count = Int(end - offset)
-        let spanStart = (offset / chunk) * chunk
-        let spanEnd = min(((end &+ chunk &- 1) / chunk) * chunk, capacity)
+        let count = Int(end &- offset)
+        let spanStart = alignDownChunk(offset)
+        let spanEnd = min(alignUpChunk(end), capacity)
 
-        // Collect the covering entries, if each holds (or will hold) the part
-        // of the request that falls in its chunk.
+        // Fast path (~99% of reads): request lies within a single chunk.
+        // On a ready hit this takes ONE unfair lock, ZERO NSCondition locks,
+        // ZERO heap Arrays, ZERO Date() syscalls, and ZERO copies for full chunks.
+        if spanStart &+ chunk >= spanEnd {
+            let reqLo = Int(offset &- spanStart)
+            let reqHi = reqLo + count
+
+            lock.lock()
+            noteReadLocked()
+            if let e = map[spanStart], e.covers(reqLo, reqHi) {
+                switch resolveLocked(e) {
+                case .ready(let chunkData):
+                    order.touch(spanStart)
+                    if e.speculative {
+                        if !e.used {
+                            e.used = true
+                            statsStore.speculatedUsed += 1
+                        }
+                    } else {
+                        readAround?.observe(offset: offset, length: count)
+                    }
+                    statsStore.hits += 1
+                    let toIssue = speculateAfterLocked(offset: offset, length: count)
+                    let entryLo = e.lo
+                    lock.unlock()
+                    if !toIssue.isEmpty {
+                        issueSpeculative(toIssue)
+                    }
+                    return Self.copySlice(from: chunkData, offset: reqLo - entryLo, count: count)
+
+                case .pending(let pendingState):
+                    order.touch(spanStart)
+                    if e.speculative {
+                        if !e.used {
+                            e.used = true
+                            statsStore.speculatedUsed += 1
+                        }
+                    } else {
+                        readAround?.observe(offset: offset, length: count)
+                    }
+                    let entryLo = e.lo
+                    let observed = !e.speculative
+                    lock.unlock()
+
+                    switch pendingState.wait(timeout: timeout) {
+                    case .ready(let chunkData):
+                        lock.lock()
+                        if map[spanStart] === e, e.readyData == nil {
+                            e.readyData = chunkData
+                            e.pending = nil
+                        }
+                        statsStore.hits += 1
+                        let toIssue = speculateAfterLocked(offset: offset, length: count)
+                        lock.unlock()
+                        if !toIssue.isEmpty {
+                            issueSpeculative(toIssue)
+                        }
+                        return Self.copySlice(from: chunkData, offset: reqLo - entryLo, count: count)
+
+                    case .failed:
+                        lock.lock()
+                        if map[spanStart] === e {
+                            removeLocked(spanStart)
+                        }
+                        let missPlan = beginMissLocked(offset: offset, end: end, count: count, observed: observed)
+                        lock.unlock()
+                        return try finishMiss(
+                            offset: offset, count: count, spanStart: spanStart, spanEnd: spanEnd, plan: missPlan
+                        )
+
+                    case .pending:
+                        lock.lock()
+                        statsStore.unanswered += 1
+                        dropPendingLocked()
+                        lock.unlock()
+                        throw CacheError.unanswered
+                    }
+
+                case .failed:
+                    removeLocked(spanStart)
+                    let missPlan = beginMissLocked(offset: offset, end: end, count: count, observed: false)
+                    lock.unlock()
+                    return try finishMiss(
+                        offset: offset, count: count, spanStart: spanStart, spanEnd: spanEnd, plan: missPlan
+                    )
+                }
+            }
+
+            // Single-chunk miss: plan immediately under the same lock acquisition.
+            let missPlan = beginMissLocked(offset: offset, end: end, count: count, observed: false)
+            lock.unlock()
+            return try finishMiss(
+                offset: offset, count: count, spanStart: spanStart, spanEnd: spanEnd, plan: missPlan
+            )
+        }
+
+        // Multi-chunk span path: collect all covering entries under one lock.
         lock.lock()
         noteReadLocked()
-        var entries: [(key: UInt64, entry: Entry)] = []
+        var readyParts: [(start: UInt64, data: Data)] = []
+        var pendingEntries: [(key: UInt64, entry: Entry, pending: PendingState?, ready: Data?)] = []
         var allPresent = true
+        var anyPending = false
+        var anyFailed = false
+        var speculated = false
         var co = spanStart
         while co < spanEnd {
             guard let e = map[co],
-                  e.covers(Int(max(offset, co) - co), Int(min(end, co &+ chunk) - co)) else {
+                  e.covers(Int(max(offset, co) &- co), Int(min(end, co &+ chunk) &- co)) else {
                 allPresent = false
                 break
             }
-            entries.append((co, e))
-            co += chunk
+            switch resolveLocked(e) {
+            case .ready(let data):
+                if !anyPending {
+                    readyParts.append((co &+ UInt64(e.lo), data))
+                }
+                pendingEntries.append((co, e, nil, data))
+            case .pending(let p):
+                anyPending = true
+                pendingEntries.append((co, e, p, nil))
+            case .failed:
+                anyFailed = true
+                pendingEntries.append((co, e, nil, nil))
+            }
+            co &+= chunk
         }
-        var observed = false
-        if allPresent {
-            var speculated = false
-            for (key, e) in entries {
-                order.touch(key)
-                if e.speculative {
+
+        if allPresent && !anyFailed && !anyPending {
+            for item in pendingEntries {
+                order.touch(item.key)
+                if item.entry.speculative {
                     speculated = true
-                    if !e.used {
-                        e.used = true
+                    if !item.entry.used {
+                        item.entry.used = true
                         statsStore.speculatedUsed += 1
                     }
                 }
             }
-            // Speculation answered this one, and would have whatever the
-            // read-around unit: it is not evidence about the miss path.
+            if !speculated {
+                readAround?.observe(offset: offset, length: count)
+            }
+            statsStore.hits += 1
+            let toIssue = speculateAfterLocked(offset: offset, length: count)
+            lock.unlock()
+            if !toIssue.isEmpty {
+                issueSpeculative(toIssue)
+            }
+            return Self.assemble(readyParts, offset: offset, count: count)
+        }
+
+        if allPresent && !anyFailed && anyPending {
+            for item in pendingEntries {
+                order.touch(item.key)
+                if item.entry.speculative {
+                    speculated = true
+                    if !item.entry.used {
+                        item.entry.used = true
+                        statsStore.speculatedUsed += 1
+                    }
+                }
+            }
+            var observed = false
             if !speculated {
                 readAround?.observe(offset: offset, length: count)
                 observed = true
             }
-        }
-        lock.unlock()
-
-        if allPresent {
-            var collected: [(start: UInt64, data: Data)] = []
-            var anyFailed = false
-            for (key, e) in entries {
-                e.cond.lock()
-                let deadline = Date().addingTimeInterval(timeout)
-                var timedOut = false
-                while case .pending = e.state {
-                    if !e.cond.wait(until: deadline) { timedOut = true; break }
-                }
-                let state = e.state
-                e.cond.unlock()
-                switch state {
-                case .ready(let data): collected.append((key &+ UInt64(e.lo), data))
-                case .failed: anyFailed = true
-                case .pending:
-                    precondition(timedOut)
-                    lock.lock()
-                    statsStore.unanswered += 1
-                    dropPendingLocked()
-                    lock.unlock()
-                    throw CacheError.unanswered
-                }
-                if anyFailed { break }
-            }
-            if !anyFailed {
-                lock.lock(); statsStore.hits += 1; lock.unlock()
-                let out = Self.assemble(collected, offset: offset, count: count)
-                speculateAfter(offset: offset, length: count)
-                return out
-            }
-            // A speculative read failed. Purge what failed and read for real:
-            // speculation is only ever an optimisation, and the *real* read's
-            // error handling belongs to the synchronous path below.
-            lock.lock()
-            co = spanStart
-            while co < spanEnd {
-                if let e = map[co], case .failed = e.snapshot {
-                    removeLocked(co)
-                }
-                co += chunk
-            }
             lock.unlock()
+
+            var collected: [(start: UInt64, data: Data)] = []
+            collected.reserveCapacity(pendingEntries.count)
+            var waitFailed = false
+            for item in pendingEntries {
+                if let ready = item.ready {
+                    collected.append((item.key &+ UInt64(item.entry.lo), ready))
+                } else if let p = item.pending {
+                    switch p.wait(timeout: timeout) {
+                    case .ready(let data):
+                        collected.append((item.key &+ UInt64(item.entry.lo), data))
+                    case .failed:
+                        waitFailed = true
+                    case .pending:
+                        lock.lock()
+                        statsStore.unanswered += 1
+                        dropPendingLocked()
+                        lock.unlock()
+                        throw CacheError.unanswered
+                    }
+                } else {
+                    waitFailed = true
+                }
+                if waitFailed { break }
+            }
+            if !waitFailed {
+                lock.lock()
+                for (idx, item) in pendingEntries.enumerated() where item.pending != nil {
+                    if map[item.key] === item.entry, item.entry.readyData == nil {
+                        item.entry.readyData = collected[idx].data
+                        item.entry.pending = nil
+                    }
+                }
+                statsStore.hits += 1
+                let toIssue = speculateAfterLocked(offset: offset, length: count)
+                lock.unlock()
+                if !toIssue.isEmpty {
+                    issueSpeculative(toIssue)
+                }
+                return Self.assemble(collected, offset: offset, count: count)
+            }
+
+            lock.lock()
+            var purge = spanStart
+            while purge < spanEnd {
+                if let e = map[purge], case .failed = resolveLocked(e) {
+                    removeLocked(purge)
+                }
+                purge &+= chunk
+            }
+            let missPlan = beginMissLocked(offset: offset, end: end, count: count, observed: observed)
+            lock.unlock()
+            return try finishMiss(
+                offset: offset, count: count, spanStart: spanStart, spanEnd: spanEnd, plan: missPlan
+            )
         }
 
-        // Miss: one synchronous fetch of the request widened to the
-        // read-around unit, kept chunk-wise so the next nearby read is a
-        // memory copy. The unit divides the chunk, so the window never
-        // reaches a chunk the request does not touch.
-        lock.lock()
+        if allPresent && anyFailed {
+            var purge = spanStart
+            while purge < spanEnd {
+                if let e = map[purge], case .failed = resolveLocked(e) {
+                    removeLocked(purge)
+                }
+                purge &+= chunk
+            }
+        }
+        let missPlan = beginMissLocked(offset: offset, end: end, count: count, observed: false)
+        lock.unlock()
+        return try finishMiss(
+            offset: offset, count: count, spanStart: spanStart, spanEnd: spanEnd, plan: missPlan
+        )
+    }
+
+    private struct MissPlan {
+        let fetchStart: UInt64
+        let fetchEnd: UInt64
+        let fetchLen: Int
+        let generation: UInt64
+    }
+
+    @inline(__always)
+    private func beginMissLocked(offset: UInt64, end: UInt64, count: Int, observed: Bool) -> MissPlan {
         if !observed { readAround?.observe(offset: offset, length: count) }
         let unit = UInt64(readAround?.unitBytes ?? chunkBytes)
-        let fetchStart = (offset / unit) * unit
-        let fetchEnd = min(((end &+ unit &- 1) / unit) * unit, capacity)
-        let fetchLen = Int(fetchEnd - fetchStart)
+        let fetchStart: UInt64
+        let fetchEnd: UInt64
+        if unit.nonzeroBitCount == 1 {
+            let mask = unit &- 1
+            fetchStart = offset & ~mask
+            fetchEnd = min((end &+ mask) & ~mask, capacity)
+        } else {
+            fetchStart = (offset / unit) * unit
+            fetchEnd = min(((end &+ unit &- 1) / unit) * unit, capacity)
+        }
+        let fetchLen = Int(fetchEnd &- fetchStart)
         statsStore.misses += 1
-        statsStore.readAroundBytes += UInt64(fetchLen - count)
-        let generation = writeGeneration
-        lock.unlock()
-        let data = try fetchSync(fetchStart, fetchLen)
-        guard data.count == fetchLen else { throw CacheError.shortRead }
+        statsStore.readAroundBytes &+= UInt64(fetchLen - count)
+        return MissPlan(
+            fetchStart: fetchStart,
+            fetchEnd: fetchEnd,
+            fetchLen: fetchLen,
+            generation: writeGeneration
+        )
+    }
 
+    private func finishMiss(
+        offset: UInt64,
+        count: Int,
+        spanStart: UInt64,
+        spanEnd: UInt64,
+        plan: MissPlan
+    ) throws -> Data {
+        let data = try fetchSync(plan.fetchStart, plan.fetchLen)
+        guard data.count == plan.fetchLen else { throw CacheError.shortRead }
+
+        let chunk = chunkU64
         lock.lock()
-        if writeGeneration == generation {
-            co = spanStart
-            while co < spanEnd {
-                let pieceStart = max(fetchStart, co)
-                let pieceEnd = min(fetchEnd, co &+ chunk)
-                let lo = data.startIndex + Int(pieceStart - fetchStart)
-                let hi = data.startIndex + Int(pieceEnd - fetchStart)
-                let piece = Data(data[lo ..< hi])
-                keepFetchedLocked(piece, chunk: co, at: Int(pieceStart - co))
-                co += chunk
+        if writeGeneration == plan.generation {
+            if spanStart &+ chunk >= spanEnd {
+                // Single-chunk miss: zero-copy store of fetched Data directly.
+                keepFetchedLocked(data, chunk: spanStart, at: Int(plan.fetchStart &- spanStart))
+            } else {
+                var co = spanStart
+                while co < spanEnd {
+                    let pieceStart = max(plan.fetchStart, co)
+                    let pieceEnd = min(plan.fetchEnd, co &+ chunk)
+                    let piece = Self.copySlice(
+                        from: data,
+                        offset: Int(pieceStart &- plan.fetchStart),
+                        count: Int(pieceEnd &- pieceStart)
+                    )
+                    keepFetchedLocked(piece, chunk: co, at: Int(pieceStart &- co))
+                    co &+= chunk
+                }
             }
             evictLocked()
         }
+        let toIssue = speculateAfterLocked(offset: offset, length: count)
         lock.unlock()
 
-        speculateAfter(offset: offset, length: count)
-        let skip = Int(offset - fetchStart)
-        let outStart = data.startIndex + skip
-        return Data(data[outStart ..< outStart + count])
+        if !toIssue.isEmpty {
+            issueSpeculative(toIssue)
+        }
+        return Self.copySlice(from: data, offset: Int(offset &- plan.fetchStart), count: count)
     }
 
     /// Keep freshly fetched bytes `piece`, which start `lo` bytes into the
@@ -387,7 +651,7 @@ public final class PrefetchChunkCache: @unchecked Sendable {
         var bytes = piece
         var start = lo
         if let old = map[key] {
-            switch old.snapshot {
+            switch resolveLocked(old) {
             case .pending:
                 // Replaced outright by a whole chunk, as always: its late
                 // reply fills an orphan, never resurrected into the map.
@@ -396,10 +660,25 @@ public final class PrefetchChunkCache: @unchecked Sendable {
                 if old.lo <= lo + piece.count, lo <= old.lo + oldBytes.count {
                     start = min(lo, old.lo)
                     let end = max(lo + piece.count, old.lo + oldBytes.count)
-                    var merged = Data(count: end - start)
-                    merged.replaceSubrange((old.lo - start) ..< (old.lo - start + oldBytes.count), with: oldBytes)
-                    merged.replaceSubrange((lo - start) ..< (lo - start + piece.count), with: piece)
-                    bytes = merged
+                    let mergedLen = end - start
+                    if let ptr = malloc(mergedLen) {
+                        oldBytes.withUnsafeBytes { src in
+                            if let base = src.baseAddress {
+                                memcpy(ptr.advanced(by: old.lo - start), base, oldBytes.count)
+                            }
+                        }
+                        piece.withUnsafeBytes { src in
+                            if let base = src.baseAddress {
+                                memcpy(ptr.advanced(by: lo - start), base, piece.count)
+                            }
+                        }
+                        bytes = Data(bytesNoCopy: ptr, count: mergedLen, deallocator: .free)
+                    } else {
+                        var merged = Data(count: mergedLen)
+                        merged.replaceSubrange((old.lo - start) ..< (old.lo - start + oldBytes.count), with: oldBytes)
+                        merged.replaceSubrange((lo - start) ..< (lo - start + piece.count), with: piece)
+                        bytes = merged
+                    }
                 }
             case .failed:
                 break
@@ -418,9 +697,11 @@ public final class PrefetchChunkCache: @unchecked Sendable {
         lock.lock()
         policy.reset()
         writeGeneration &+= 1
-        if length > 0 {
+        if length > 0 && !map.isEmpty {
             forEachOverlappingChunkLocked(offset: offset, length: length) { co, e in
-                if case .pending = e.snapshot { removeLocked(co) }
+                if e.readyData == nil {
+                    if case .pending = resolveLocked(e) { removeLocked(co) }
+                }
             }
         }
         lock.unlock()
@@ -432,28 +713,39 @@ public final class PrefetchChunkCache: @unchecked Sendable {
     public func didWrite(_ data: Data, at offset: UInt64) {
         lock.lock()
         writeGeneration &+= 1
-        if !data.isEmpty {
+        if !data.isEmpty && !map.isEmpty {
             let end = offset &+ UInt64(data.count)
             forEachOverlappingChunkLocked(offset: offset, length: data.count) { co, e in
-                switch e.snapshot {
-                case .ready(let old):
-                    let entryStart = co &+ UInt64(e.lo)
-                    let entryEnd = entryStart &+ UInt64(old.count)
-                    let isectStart = max(offset, entryStart)
-                    let isectEnd = min(end, entryEnd)
-                    guard isectStart < isectEnd else { return }
-                    var patched = old
-                    let sliceStart = data.startIndex + Int(isectStart - offset)
-                    let sliceEnd = data.startIndex + Int(isectEnd - offset)
-                    patched.replaceSubrange(
-                        Int(isectStart - entryStart) ..< Int(isectEnd - entryStart),
-                        with: data[sliceStart ..< sliceEnd])
-                    e.replaceReady(patched)
-                case .pending, .failed:
-                    // Speculation issued between willWrite and now raced the
-                    // write on the wire; if it has not resolved to usable
-                    // bytes yet, its era is unknowable. Drop it.
-                    removeLocked(co)
+                if e.readyData == nil {
+                    switch resolveLocked(e) {
+                    case .ready:
+                        break
+                    case .pending, .failed:
+                        // Speculation issued between willWrite and now raced the
+                        // write on the wire; if it has not resolved to usable
+                        // bytes yet, its era is unknowable. Drop it.
+                        removeLocked(co)
+                        return
+                    }
+                }
+                let entryStart = co &+ UInt64(e.lo)
+                let entryEnd = entryStart &+ UInt64(e.length)
+                let isectStart = max(offset, entryStart)
+                let isectEnd = min(end, entryEnd)
+                guard isectStart < isectEnd else { return }
+                let dstOff = Int(isectStart &- entryStart)
+                let srcOff = Int(isectStart &- offset)
+                let copyLen = Int(isectEnd &- isectStart)
+                // Mutates `e.readyData` in place when uniquely referenced
+                // (O(copyLen) instead of copying the entire 256 KiB chunk),
+                // while Swift Data CoW automatically clones if a concurrent
+                // reader still holds a snapshot.
+                e.readyData!.withUnsafeMutableBytes { dstBuf in
+                    guard let dstBase = dstBuf.baseAddress else { return }
+                    data.withUnsafeBytes { srcBuf in
+                        guard let srcBase = srcBuf.baseAddress else { return }
+                        memcpy(dstBase.advanced(by: dstOff), srcBase.advanced(by: srcOff), copyLen)
+                    }
                 }
             }
         }
@@ -466,7 +758,7 @@ public final class PrefetchChunkCache: @unchecked Sendable {
     public func writeFailed(offset: UInt64, length: Int) {
         lock.lock()
         writeGeneration &+= 1
-        if length > 0 {
+        if length > 0 && !map.isEmpty {
             forEachOverlappingChunkLocked(offset: offset, length: length) { co, _ in
                 removeLocked(co)
             }
@@ -487,54 +779,62 @@ public final class PrefetchChunkCache: @unchecked Sendable {
 
     /// Walk the chunk-aligned keys covering `[offset, offset+length)` that
     /// are present in the map. Must be called with `lock` held.
+    @inline(__always)
     private func forEachOverlappingChunkLocked(
         offset: UInt64, length: Int, _ body: (UInt64, Entry) -> Void
     ) {
-        let chunk = UInt64(chunkBytes)
-        var co = (offset / chunk) * chunk
+        let chunk = chunkU64
+        var co = alignDownChunk(offset)
         let end = offset &+ UInt64(length)
         while co < end, co < capacity {
             if let e = map[co] { body(co, e) }
-            co += chunk
+            co &+= chunk
         }
     }
 
-    /// Ask the policy whether this read has earned speculation, and keep that
-    /// many chunks on their way beyond it.
-    private func speculateAfter(offset: UInt64, length: Int) {
-        var toIssue: [(UInt64, Int, Entry)] = []
-        lock.lock()
+    /// Ask the policy whether this read has earned speculation, and collect
+    /// any chunks to issue beyond it. Must be called with `lock` held.
+    private func speculateAfterLocked(offset: UInt64, length: Int) -> [(UInt64, Int, PendingState)] {
         let depth = policy.noteServed(offset: offset, length: length)
-        if depth > 0 {
-            statsStore.maxDepth = max(statsStore.maxDepth, depth)
-            let chunk = UInt64(chunkBytes)
-            var co = ((offset &+ UInt64(length) &+ chunk &- 1) / chunk) * chunk
-            var considered = 0
-            while considered < depth, co < capacity {
-                let clen = fullLength(co)
-                // Absent, or left partly cached by a miss: either way a
-                // stream about to cross the chunk needs all of it.
-                let wanted = map[co].map { e -> Bool in
-                    if case .ready = e.snapshot { return !e.covers(0, clen) }
-                    return false
-                } ?? true
-                if wanted {
-                    let e = Entry(pendingSpeculativeOf: clen)
-                    replaceLocked(co, with: e)
-                    toIssue.append((co, clen, e))
-                    statsStore.chunksSpeculated += 1
-                    statsStore.speculatedBytes += UInt64(clen)
+        guard depth > 0 else { return [] }
+        statsStore.maxDepth = max(statsStore.maxDepth, depth)
+        var toIssue: [(UInt64, Int, PendingState)] = []
+        let chunk = chunkU64
+        var co = alignUpChunk(offset &+ UInt64(length))
+        var considered = 0
+        while considered < depth, co < capacity {
+            let clen = fullLength(co)
+            // Absent, or left partly cached by a miss: either way a
+            // stream about to cross the chunk needs all of it.
+            let wanted: Bool
+            if let existing = map[co] {
+                if case .ready = resolveLocked(existing) {
+                    wanted = !existing.covers(0, clen)
+                } else {
+                    wanted = false
                 }
-                considered += 1
-                co += chunk
+            } else {
+                wanted = true
             }
-            evictLocked()
+            if wanted {
+                let e = Entry(pendingSpeculativeOf: clen)
+                let pending = e.pending!
+                replaceLocked(co, with: e)
+                toIssue.append((co, clen, pending))
+                statsStore.chunksSpeculated += 1
+                statsStore.speculatedBytes &+= UInt64(clen)
+            }
+            considered += 1
+            co &+= chunk
         }
-        lock.unlock()
+        evictLocked()
+        return toIssue
+    }
 
-        for (co, clen, e) in toIssue {
+    private func issueSpeculative(_ toIssue: [(UInt64, Int, PendingState)]) {
+        for (co, clen, pending) in toIssue {
             fetchAsync(co, clen) { data in
-                e.fill(data?.count == clen ? data : nil)
+                pending.fill(data?.count == clen ? data : nil)
             }
         }
     }
@@ -575,8 +875,14 @@ public final class PrefetchChunkCache: @unchecked Sendable {
     /// Forget everything still pending — for the unanswered path, where the
     /// session is presumed in trouble and nobody should wait on those again.
     private func dropPendingLocked() {
-        for (key, e) in map {
-            if case .pending = e.snapshot { removeLocked(key) }
+        var toRemove: [UInt64] = []
+        for (key, e) in map where e.readyData == nil {
+            if case .pending = resolveLocked(e) {
+                toRemove.append(key)
+            }
+        }
+        for key in toRemove {
+            removeLocked(key)
         }
     }
 
@@ -584,10 +890,11 @@ public final class PrefetchChunkCache: @unchecked Sendable {
     /// chunk first. Pending chunks are never evicted: they represent traffic
     /// already bought, and a waiter may hold a reference.
     private func evictLocked() {
-        var candidate = order.oldest
-        while residentBytes > maxCachedBytes, let key = candidate {
-            candidate = order.newer(than: key)
-            guard let e = map[key], case .ready(let data) = e.snapshot else { continue }
+        var cursor = order.oldestCursor
+        while residentBytes > maxCachedBytes, cursor >= 0 {
+            let key = order.key(at: cursor)
+            cursor = order.newerCursor(than: cursor)
+            guard let e = map[key], case .ready(let data) = resolveLocked(e) else { continue }
             removeLocked(key)
             // Only what a caller read moves down a tier: unread speculation
             // was never wanted the first time. And only whole chunks: the
@@ -599,21 +906,64 @@ public final class PrefetchChunkCache: @unchecked Sendable {
         }
     }
 
+    @inline(__always)
+    private static func copySlice(from source: Data, offset: Int, count: Int) -> Data {
+        if count == 0 { return Data() }
+        if offset == 0 && count == source.count { return source }
+        if count <= 14 {
+            let lo = source.startIndex + offset
+            return Data(source[lo ..< lo + count])
+        }
+        guard let ptr = malloc(count) else {
+            let lo = source.startIndex + offset
+            return Data(source[lo ..< lo + count])
+        }
+        source.withUnsafeBytes { src in
+            if let base = src.baseAddress {
+                memcpy(ptr, base.advanced(by: offset), count)
+            }
+        }
+        return Data(bytesNoCopy: ptr, count: count, deallocator: .free)
+    }
+
     /// Splice `[offset, offset+count)` out of entry buffers in ascending
     /// order, each starting at absolute offset `start`. The caller checked
     /// that together they cover the range.
     private static func assemble(_ parts: [(start: UInt64, data: Data)],
                                  offset: UInt64, count: Int) -> Data {
-        var out = Data(capacity: count)
+        if count == 0 { return Data() }
+        if parts.count == 1 {
+            let (start, data) = parts[0]
+            return copySlice(from: data, offset: Int(offset &- start), count: count)
+        }
+        guard let ptr = malloc(count) else {
+            var out = Data(capacity: count)
+            let end = offset &+ UInt64(count)
+            for (start, data) in parts {
+                let s = max(offset, start)
+                let e = min(end, start &+ UInt64(data.count))
+                guard s < e else { continue }
+                let lo = data.startIndex + Int(s &- start)
+                let hi = data.startIndex + Int(e &- start)
+                out.append(data[lo ..< hi])
+            }
+            return out
+        }
+        var written = 0
         let end = offset &+ UInt64(count)
         for (start, data) in parts {
             let s = max(offset, start)
             let e = min(end, start &+ UInt64(data.count))
             guard s < e else { continue }
-            let lo = data.startIndex + Int(s - start)
-            let hi = data.startIndex + Int(e - start)
-            out.append(data[lo ..< hi])
+            let srcOff = Int(s &- start)
+            let len = Int(e &- s)
+            data.withUnsafeBytes { src in
+                if let base = src.baseAddress {
+                    memcpy(ptr.advanced(by: written), base.advanced(by: srcOff), len)
+                }
+            }
+            written += len
         }
-        return out
+        return Data(bytesNoCopy: ptr, count: written, deallocator: .free)
     }
 }

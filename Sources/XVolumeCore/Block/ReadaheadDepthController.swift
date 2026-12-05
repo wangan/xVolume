@@ -39,10 +39,17 @@ public struct ReadaheadDepthController: Sendable {
     /// went quiet.
     private static let idleCapNanos: UInt64 = 100_000_000
 
-    /// Most recent second first. Weights below line up with this order.
-    private static let weights = [0.6, 0.3, 0.1]
+    /// Most recent second first.
+    private static let weights = (0.6, 0.3, 0.1)
 
-    private var buckets = [(used: 0, wasted: 0), (used: 0, wasted: 0), (used: 0, wasted: 0)]
+    private struct Bucket: Sendable {
+        var used: Int = 0
+        var wasted: Int = 0
+    }
+
+    private var b0 = Bucket()
+    private var b1 = Bucket()
+    private var b2 = Bucket()
     private var activeNanos: UInt64 = 0
 
     public private(set) var cap: Int
@@ -59,37 +66,44 @@ public struct ReadaheadDepthController: Sendable {
     /// A speculative chunk reached a terminal state: read at least once before
     /// it left the cache, or evicted having never been wanted. Chunks still
     /// resident are deliberately not counted — see `Stats.resolvedUsed`.
+    @inline(__always)
     public mutating func recordResolved(used: Int, wasted: Int) {
-        buckets[0].used += used
-        buckets[0].wasted += wasted
+        b0.used += used
+        b0.wasted += wasted
     }
 
     /// Feed the gap since the previous read. Rolls the window and re-evaluates
     /// each time a second of *activity* has accumulated.
     @discardableResult
+    @inline(__always)
     public mutating func advance(sinceLastReadNanos: UInt64) -> Bool {
         activeNanos &+= min(sinceLastReadNanos, Self.idleCapNanos)
         guard activeNanos >= Self.bucketNanos else { return false }
         activeNanos -= Self.bucketNanos
         // Evaluate *before* rolling, while the just-completed second is still
-        // index 0 and carries the 0.6 weight.
+        // b0 and carries the 0.6 weight.
         adjust()
-        buckets = [(used: 0, wasted: 0), buckets[0], buckets[1]]
+        b2 = b1
+        b1 = b0
+        b0 = Bucket()
         return true
     }
 
     /// The weighted waste share over the window, or nil when the window holds
     /// too little to act on.
     public var wasteShare: Double? {
-        let settled = buckets.reduce(0) { $0 + $1.used + $1.wasted }
-        guard settled >= Self.minSamples else { return nil }
+        let s0 = b0.used + b0.wasted
+        let s1 = b1.used + b1.wasted
+        let s2 = b2.used + b2.wasted
+        guard s0 + s1 + s2 >= Self.minSamples else { return nil }
         // Weighted over *counts*, not over per-bucket ratios: a second holding
         // three chunks must not outvote one holding three hundred.
-        var wasted = 0.0, total = 0.0
-        for (i, b) in buckets.enumerated() {
-            wasted += Self.weights[i] * Double(b.wasted)
-            total += Self.weights[i] * Double(b.used + b.wasted)
-        }
+        let wasted = Self.weights.0 * Double(b0.wasted)
+            + Self.weights.1 * Double(b1.wasted)
+            + Self.weights.2 * Double(b2.wasted)
+        let total = Self.weights.0 * Double(s0)
+            + Self.weights.1 * Double(s1)
+            + Self.weights.2 * Double(s2)
         guard total > 0 else { return nil }
         return wasted / total
     }
