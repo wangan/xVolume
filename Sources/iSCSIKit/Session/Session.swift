@@ -72,17 +72,9 @@ public actor ISCSISession {
     /// transitioned to a newer connection generation.
     public private(set) var staleCompletionCount: UInt64 = 0
 
-    /// Shared deadline watchdog for per-command `execute(_:)` timeouts, eliminating
-    /// two unstructured `Task` allocations and a `Task.sleep(30s)` timer per iSCSI command.
-    private let deadlineWatchdog = SharedDeadlineWatchdog()
-
     /// Called for each `SessionEvent`. Set by the daemon to route them into the
     /// unified log; nil everywhere else, so tests and the CLI pay nothing.
     private var onEvent: (@Sendable (SessionEvent) -> Void)?
-
-    deinit {
-        deadlineWatchdog.shutdown()
-    }
 
     public func setEventHandler(_ handler: @escaping @Sendable (SessionEvent) -> Void) {
         onEvent = handler
@@ -159,47 +151,6 @@ public actor ISCSISession {
 
     // MARK: - SCSI task execution
 
-    /// Executes one SCSI task against `connection` guarded by the session's
-    /// shared deadline watchdog (zero per-command `Task` / `Task.sleep` allocations).
-    /// On expiry, closes `connection` (which immediately unblocks `connection.execute`)
-    /// and throws `DeadlineError.timedOut`.
-    private nonisolated static func executeWithTaskDeadline(
-        on connection: ISCSIConnection,
-        task: SCSITask,
-        timeout: Duration?,
-        watchdog: SharedDeadlineWatchdog
-    ) async throws -> SCSITaskResult {
-        guard let timeout else {
-            return try await connection.execute(task)
-        }
-        let race = OSAllocatedUnfairLock<(finished: Bool, timedOut: Bool)>(
-            initialState: (finished: false, timedOut: false)
-        )
-        let wdID = watchdog.register(timeout: timeout) {
-            let shouldClose = race.withLock { s -> Bool in
-                guard !s.finished && !s.timedOut else { return false }
-                s.timedOut = true
-                return true
-            }
-            if shouldClose {
-                Task { await connection.close() }
-            }
-        }
-        defer {
-            race.withLock { $0.finished = true }
-            watchdog.unregister(wdID)
-        }
-        do {
-            return try await connection.execute(task)
-        } catch {
-            if race.withLock({ $0.timedOut }) {
-                await connection.close()
-                throw DeadlineError.timedOut
-            }
-            throw error
-        }
-    }
-
     private func recordStaleCompletion() {
         staleCompletionCount &+= 1
     }
@@ -216,10 +167,84 @@ public actor ISCSISession {
     /// subsequent requests and throws `SessionError.uncertainWriteOutcome`.
     ///
     /// Runs `nonisolated` on the steady-state happy path using the lock-protected
-    /// `activeState` mirror so each I/O avoids hopping onto and off `ISCSISession`'s
-    /// actor executor before/after `ISCSIConnection.execute`.
+    /// `activeState` mirror and `ISCSIConnection`'s inline deadline watchdog so
+    /// each I/O incurs zero actor hops and zero per-command watchdog allocations.
     public nonisolated func execute(_ task: SCSITask) async throws -> SCSITaskResult {
-        let canRetryAfterDispatch = task.isSafeToRetryAfterDispatch
+        try await executeWithRecovery(
+            canRetryAfterDispatch: task.isSafeToRetryAfterDispatch,
+            opcode: task.opcode
+        ) { connection, timeout in
+            try await connection.execute(task, timeout: timeout)
+        }
+    }
+
+    /// Zero-CDB-allocation block READ(16) fast path for `ISCSIBlockDevice`.
+    package nonisolated func executeRead16(
+        lun: UInt64,
+        lba: UInt64,
+        blocks: UInt32,
+        expectedLength: UInt32,
+        fua: Bool
+    ) async throws -> SCSITaskResult {
+        let cdb16 = InlineCDB16.read16(lba: lba, blocks: blocks, fua: fua)
+        return try await executeWithRecovery(
+            canRetryAfterDispatch: true,
+            opcode: 0x88
+        ) { connection, timeout in
+            try await connection.executeBlockIO(
+                lun: lun,
+                cdb16: cdb16,
+                direction: .read(expected: expectedLength),
+                timeout: timeout
+            )
+        }
+    }
+
+    /// Zero-CDB-allocation block WRITE(16) fast path for `ISCSIBlockDevice`.
+    /// Never automatically replayed after dispatch (throws `uncertainWriteOutcome`).
+    package nonisolated func executeWrite16(
+        lun: UInt64,
+        lba: UInt64,
+        blocks: UInt32,
+        data: Data,
+        fua: Bool
+    ) async throws -> SCSITaskResult {
+        let cdb16 = InlineCDB16.write16(lba: lba, blocks: blocks, fua: fua)
+        return try await executeWithRecovery(
+            canRetryAfterDispatch: false,
+            opcode: 0x8A
+        ) { connection, timeout in
+            try await connection.executeBlockIO(
+                lun: lun,
+                cdb16: cdb16,
+                direction: .write(data),
+                timeout: timeout
+            )
+        }
+    }
+
+    /// Zero-CDB-allocation SYNCHRONIZE CACHE(16) fast path for `ISCSIBlockDevice`.
+    /// Never automatically replayed after dispatch (throws `uncertainWriteOutcome`).
+    package nonisolated func executeSynchronizeCache16(lun: UInt64) async throws -> SCSITaskResult {
+        let cdb16 = InlineCDB16.synchronizeCache16()
+        return try await executeWithRecovery(
+            canRetryAfterDispatch: false,
+            opcode: 0x91
+        ) { connection, timeout in
+            try await connection.executeBlockIO(
+                lun: lun,
+                cdb16: cdb16,
+                direction: .none,
+                timeout: timeout
+            )
+        }
+    }
+
+    private nonisolated func executeWithRecovery(
+        canRetryAfterDispatch: Bool,
+        opcode: UInt8?,
+        submit: (ISCSIConnection, Duration?) async throws -> SCSITaskResult
+    ) async throws -> SCSITaskResult {
         var attempt = 0
         while true {
             let snap = activeState.withLock { $0 }
@@ -232,12 +257,7 @@ public actor ISCSISession {
                 (connection, attemptGeneration) = try await ensureActiveWithGeneration()
             }
             do {
-                let result = try await Self.executeWithTaskDeadline(
-                    on: connection,
-                    task: task,
-                    timeout: policy.taskTimeout,
-                    watchdog: deadlineWatchdog
-                )
+                let result = try await submit(connection, policy.taskTimeout)
                 let currentGeneration = activeState.withLock { $0.generation }
                 guard currentGeneration == attemptGeneration else {
                     await recordStaleCompletion()
@@ -263,14 +283,12 @@ public actor ISCSISession {
                         await dropConnection(ifGeneration: attemptGeneration)
                     }
                     throw SessionError.uncertainWriteOutcome(
-                        opcode: task.opcode,
+                        opcode: opcode,
                         reason: "connection lost before completion delivery (\(error)); mutating command not replayed"
                     )
                 }
                 guard !isLoggedOut, attempt < policy.taskRetries else { throw error }
                 attempt += 1
-                // The connection died (or the target killed it). Recover and
-                // resubmit — safe only for read-only / non-mutating commands.
                 try await recover(after: error, failedGeneration: attemptGeneration)
             } catch is DeadlineError {
                 try Task.checkCancellation()
@@ -282,14 +300,10 @@ public actor ISCSISession {
                         await dropConnection(ifGeneration: attemptGeneration)
                     }
                     throw SessionError.uncertainWriteOutcome(
-                        opcode: task.opcode,
+                        opcode: opcode,
                         reason: "command timed out before completion delivery; mutating command not replayed"
                     )
                 }
-                // The deadline aborted the task at the target. Re-login rather
-                // than resubmit on the same connection; when retries run out,
-                // drop the connection so the next caller starts fresh instead
-                // of queueing behind the wedge.
                 guard !isLoggedOut, attempt < policy.taskRetries else {
                     await dropConnection(ifGeneration: attemptGeneration)
                     throw SessionError.taskTimedOut

@@ -48,6 +48,31 @@ public enum CRC32C {
         return xvolume_crc32c(crc, base, raw.count)
     }
 
+    /// Fused copy + running CRC-32C over `count` non-overlapping bytes from
+    /// `src` to `dst` in a single memory pass.
+    @inlinable
+    public static func copyAndUpdate(
+        _ crc: UInt32,
+        dst: UnsafeMutableRawPointer,
+        src: UnsafeRawPointer,
+        count: Int
+    ) -> UInt32 {
+        guard count > 0 else { return crc }
+        return xvolume_memcpy_crc32c(crc, dst, src, count)
+    }
+
+    /// Fused copy + finalized CRC-32C over `count` non-overlapping bytes from
+    /// `src` to `dst` in a single memory pass.
+    @inlinable
+    public static func copyAndChecksum(
+        dst: UnsafeMutableRawPointer,
+        src: UnsafeRawPointer,
+        count: Int
+    ) -> UInt32 {
+        guard count > 0 else { return 0 }
+        return xvolume_memcpy_crc32c(0xFFFF_FFFF, dst, src, count) ^ 0xFFFF_FFFF
+    }
+
     @inlinable
     public static func finalize(_ crc: UInt32) -> UInt32 { crc ^ 0xFFFF_FFFF }
 

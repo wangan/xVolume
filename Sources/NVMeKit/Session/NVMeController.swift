@@ -80,17 +80,9 @@ public actor NVMeController {
         var maxTransferBytes: Int? = nil
     }
     private let fastState = OSAllocatedUnfairLock<FastState>(initialState: FastState())
-    /// Shared deadline watchdog for per-command `execute(_:)` timeouts,
-    /// eliminating two unstructured `Task` allocations and a `Task.sleep(30s)`
-    /// timer per NVMe command.
-    private let deadlineWatchdog = SharedDeadlineWatchdog()
     /// The last `logout()` saw CSTS.SHST report the shutdown complete.
     public private(set) var shutdownAcknowledged = false
     private var onEvent: (@Sendable (SessionEvent) -> Void)?
-
-    deinit {
-        deadlineWatchdog.shutdown()
-    }
 
     public nonisolated var connectionGenerationSnapshot: UInt64 {
         fastState.withLock { $0.generation }
@@ -235,49 +227,6 @@ public actor NVMeController {
         }
     }
 
-    /// Executes one NVMe command against `queue` guarded by the controller's
-    /// shared deadline watchdog (zero per-command `Task` / `Task.sleep` allocations).
-    /// On expiry, closes `queue` (immediately unblocking `queue.submit`) and
-    /// throws `DeadlineError.timedOut`.
-    private nonisolated static func executeWithTaskDeadline(
-        on queue: NVMeQueue,
-        sqe: SQE,
-        data: Data,
-        expectedRead: Int,
-        timeout: Duration?,
-        watchdog: SharedDeadlineWatchdog
-    ) async throws -> NVMeCompletion {
-        guard let timeout else {
-            return try await queue.submit(sqe, data: data, expectedRead: expectedRead)
-        }
-        let race = OSAllocatedUnfairLock<(finished: Bool, timedOut: Bool)>(
-            initialState: (finished: false, timedOut: false)
-        )
-        let wdID = watchdog.register(timeout: timeout) {
-            let shouldClose = race.withLock { s -> Bool in
-                guard !s.finished && !s.timedOut else { return false }
-                s.timedOut = true
-                return true
-            }
-            if shouldClose {
-                Task { await queue.close() }
-            }
-        }
-        defer {
-            race.withLock { $0.finished = true }
-            watchdog.unregister(wdID)
-        }
-        do {
-            return try await queue.submit(sqe, data: data, expectedRead: expectedRead)
-        } catch {
-            if race.withLock({ $0.timedOut }) {
-                await queue.close()
-                throw DeadlineError.timedOut
-            }
-            throw error
-        }
-    }
-
     /// Run an I/O command to a successful completion. Read-only commands
     /// transparently rebuild the controller and retry on connection loss or
     /// timeout, and retry in place on a non-DNR Transient Transport Error (a
@@ -286,6 +235,99 @@ public actor NVMeController {
     /// automatically replayed after dispatch.
     public nonisolated func execute(_ sqe: SQE, data: Data = Data(), expectedRead: Int = 0) async throws -> NVMeCompletion {
         try await execute(on: .io, sqe, data: data, expectedRead: expectedRead)
+    }
+
+    /// Zero-SQE-allocation block I/O hot path for NVM Read, Write, and Flush,
+    /// preserving identical generation isolation, retry, DNR, and
+    /// `uncertainWriteOutcome` semantics as `execute(_:data:expectedRead:)`.
+    package nonisolated func executeBlockIO(
+        opcode: UInt8,
+        nsid: UInt32,
+        slba: UInt64,
+        blocks: UInt32,
+        fua: Bool,
+        data: Data = Data(),
+        expectedRead: Int = 0
+    ) async throws -> NVMeCompletion {
+        let canRetryAfterDispatch = data.isEmpty && opcode == NVMeOpcode.NVM.read
+        var attempt = 0
+        while true {
+            let (queue, attemptGeneration) = try await acquireQueueFast(.io)
+            do {
+                let completion = try await queue.submitBlockIO(
+                    opcode: opcode,
+                    nsid: nsid,
+                    slba: slba,
+                    blocks: blocks,
+                    fua: fua,
+                    data: data,
+                    expectedRead: expectedRead,
+                    timeout: policy.taskTimeout
+                )
+                let currentGen = fastState.withLock { $0.generation }
+                guard currentGen == attemptGeneration else {
+                    throw IOSchedulerError.staleConnectionGeneration(
+                        expected: attemptGeneration,
+                        actual: currentGen
+                    )
+                }
+                let status = completion.cqe.status
+                guard status.isSuccess else {
+                    if status.sct == NVMeQueue.transientTransportError.sct,
+                       status.sc == NVMeQueue.transientTransportError.sc {
+                        try Task.checkCancellation()
+                        let isLoggedOut = fastState.withLock { $0.loggedOut }
+                        guard canRetryAfterDispatch, !status.dnr, !isLoggedOut, attempt < policy.taskRetries else {
+                            throw NVMeBlockDeviceError.nvmeStatus(sct: status.sct, sc: status.sc, opcode: opcode)
+                        }
+                        attempt += 1
+                        continue
+                    }
+                    throw NVMeBlockDeviceError.nvmeStatus(sct: status.sct, sc: status.sc, opcode: opcode)
+                }
+                return completion
+            } catch let error as NVMeConnectionError {
+                try Task.checkCancellation()
+                if case .protocolError = error, policy.taskRetries == 0 {
+                    throw error
+                }
+                let isLoggedOut = fastState.withLock { $0.loggedOut }
+                guard canRetryAfterDispatch else {
+                    if !isLoggedOut, policy.taskRetries > 0 {
+                        try? await recover(after: error, failedGeneration: attemptGeneration)
+                    } else {
+                        await dropQueues(ifGeneration: attemptGeneration)
+                    }
+                    throw SessionError.uncertainWriteOutcome(
+                        opcode: opcode,
+                        reason: "connection lost before completion delivery (\(error)); mutating NVMe command not replayed"
+                    )
+                }
+                guard !isLoggedOut, attempt < policy.taskRetries else { throw error }
+                attempt += 1
+                try await recover(after: error, failedGeneration: attemptGeneration)
+            } catch is DeadlineError {
+                try Task.checkCancellation()
+                let isLoggedOut = fastState.withLock { $0.loggedOut }
+                guard canRetryAfterDispatch else {
+                    if !isLoggedOut, policy.taskRetries > 0 {
+                        try? await recover(after: nil, failedGeneration: attemptGeneration)
+                    } else {
+                        await dropQueues(ifGeneration: attemptGeneration)
+                    }
+                    throw SessionError.uncertainWriteOutcome(
+                        opcode: opcode,
+                        reason: "command timed out before completion delivery; mutating NVMe command not replayed"
+                    )
+                }
+                guard !isLoggedOut, attempt < policy.taskRetries else {
+                    await dropQueues(ifGeneration: attemptGeneration)
+                    throw SessionError.taskTimedOut
+                }
+                attempt += 1
+                try await recover(after: nil, failedGeneration: attemptGeneration)
+            }
+        }
     }
 
     /// The same for admin commands.
@@ -314,13 +356,11 @@ public actor NVMeController {
         while true {
             let (queue, attemptGeneration) = try await acquireQueueFast(kind)
             do {
-                let completion = try await Self.executeWithTaskDeadline(
-                    on: queue,
-                    sqe: sqe,
+                let completion = try await queue.submit(
+                    sqe,
                     data: data,
                     expectedRead: expectedRead,
-                    timeout: policy.taskTimeout,
-                    watchdog: deadlineWatchdog
+                    timeout: policy.taskTimeout
                 )
                 let currentGen = fastState.withLock { $0.generation }
                 guard currentGen == attemptGeneration else {

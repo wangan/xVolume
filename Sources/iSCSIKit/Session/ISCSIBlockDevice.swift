@@ -344,7 +344,7 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
         let ctx = try await resolveHotIOContext()
         let bs = ctx.blockSize
         let count = ctx.blockCount
-        try validate(offset: offset, length: length, blockSize: bs, capacity: count)
+        let (firstLBA, totalBlocks) = try validate(offset: offset, length: length, blockSize: bs, capacity: count)
         if trackTelemetry {
             telemetry.recordReadRequest(bytes: length)
         }
@@ -353,8 +353,6 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
             effectiveMaxTransferBytes = min(effectiveMaxTransferBytes, cap)
         }
         let blocksPerChunk = max(1, effectiveMaxTransferBytes / bs)
-        let firstLBA = offset / UInt64(bs)
-        let totalBlocks = length / bs
 
         if let sched = ctx.scheduler {
             if totalBlocks <= blocksPerChunk {
@@ -479,11 +477,27 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
 
     private nonisolated func rawReadChunk(lba: UInt64, blocks: Int, blockSize bs: Int, fua: Bool = false) async throws -> Data {
         let expectedBytes = blocks * bs
-        let result = try await executeAbsorbingUnitAttention(SCSITask(
-            lun: lunAddress,
-            cdb: CDB.read16(lba: lba, blocks: UInt32(blocks), fua: fua),
-            direction: .read(expectedLength: UInt32(expectedBytes))
-        ))
+        var attempt = 0
+        let result: SCSITaskResult
+        while true {
+            let res = try await session.executeRead16(
+                lun: lunAddress,
+                lba: lba,
+                blocks: UInt32(blocks),
+                expectedLength: UInt32(expectedBytes),
+                fua: fua
+            )
+            if res.isGood {
+                result = res
+                break
+            }
+            let sense = res.sense.flatMap(SenseData.init)
+            guard sense?.key == 0x06, attempt < 2 else {
+                result = res
+                break
+            }
+            attempt += 1
+        }
         guard result.isGood else {
             throw ISCSIBlockDeviceError.scsiError(
                 status: result.status, sense: result.sense.flatMap(SenseData.init))
@@ -534,7 +548,7 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
         let bs = ctx.blockSize
         let count = ctx.blockCount
         let effectiveFUA = ctx.writeThrough || options.forceUnitAccess
-        try validate(offset: offset, length: data.count, blockSize: bs, capacity: count)
+        let (firstLBA, totalBlocks) = try validate(offset: offset, length: data.count, blockSize: bs, capacity: count)
         if trackTelemetry {
             telemetry.recordWriteRequest(bytes: data.count, isRMW: false)
         }
@@ -544,31 +558,15 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
         }
         let blocksPerChunk = max(1, effectiveMaxTransferBytes / bs)
 
-        // Ranges, not payloads: materialising every chunk up front would copy
-        // the whole request before the first byte hit the wire. Each task
-        // slices (and `Data(...)`-normalises) its chunk when it sends it.
-        let totalBlocks = data.count / bs
-        var plan: [(lba: UInt64, bytes: Range<Data.Index>)] = []
-        plan.reserveCapacity(max(1, (totalBlocks + blocksPerChunk - 1) / blocksPerChunk))
-        var lba = offset / UInt64(bs)
-        var cursor = data.startIndex
-        var remaining = totalBlocks
-        while remaining > 0 {
-            let blocks = min(remaining, blocksPerChunk)
-            let byteLen = blocks * bs
-            plan.append((lba, cursor ..< cursor + byteLen))
-            lba += UInt64(blocks)
-            cursor += byteLen
-            remaining -= blocks
-        }
-
-        if let sched = ctx.scheduler {
-            if plan.count == 1 {
-                let singlePayload = (data.startIndex == 0 && plan[0].bytes == 0 ..< data.count)
+        // Single-chunk fast path: avoids allocating the `plan` array on every
+        // 4 KiB – 256 KiB write.
+        if totalBlocks <= blocksPerChunk {
+            if let sched = ctx.scheduler {
+                let singlePayload = (data.startIndex == 0 || updateCacheHook == nil)
                     ? data
-                    : Data(data[plan[0].bytes])
+                    : Data(data)
                 try await sched.scheduleWrite(
-                    lba: plan[0].lba,
+                    lba: firstLBA,
                     data: singlePayload,
                     fua: effectiveFUA,
                     recordRequestSize: false
@@ -583,55 +581,19 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
                 }
                 return
             }
-            // Bound queued chunk materialization to `maxChunksInFlight` so large
-            // multi-megabyte writes do not pre-copy every chunk up front.
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                var next = 0
-                func addNext() {
-                    let chunk = plan[next]
-                    next += 1
-                    group.addTask { [self] in
-                        try await sched.scheduleWrite(
-                            lba: chunk.lba,
-                            data: Data(data[chunk.bytes]),
-                            fua: effectiveFUA,
-                            recordRequestSize: false
-                        ) { [self] writeLBA, payload, fua in
-                            try await rawWriteChunk(lba: writeLBA, payload: payload, blockSize: bs, fua: fua)
-                        }
-                    }
-                }
-                while next < min(Self.maxChunksInFlight, plan.count) { addNext() }
-                while try await group.next() != nil {
-                    if next < plan.count { addNext() }
-                }
-            }
-            if trackTelemetry {
-                telemetry.recordRequestCompletion(
-                    kind: .write,
-                    nanoseconds: DispatchTime.now().uptimeNanoseconds &- requestStartNanos
-                )
-            }
-            return
-        }
 
-        // The common case should not pay for a one-member task group.
-        if plan.count == 1 {
-            let singlePayload = (data.startIndex == 0 && plan[0].bytes == 0 ..< data.count)
-                ? data
-                : Data(data[plan[0].bytes])
             do {
                 if trackTelemetry {
                     try await writeChunk(
-                        lba: plan[0].lba,
-                        payload: singlePayload,
+                        lba: firstLBA,
+                        payload: data,
                         blockSize: bs,
                         fua: effectiveFUA
                     )
                 } else {
                     try await rawWriteChunk(
-                        lba: plan[0].lba,
-                        payload: singlePayload,
+                        lba: firstLBA,
+                        payload: data,
                         blockSize: bs,
                         fua: effectiveFUA
                     )
@@ -654,10 +616,56 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
             return
         }
 
-        // Bounded: unbounded submission holds a copy of most of the request
-        // (the CmdSN window does not cap it — tasks churn while their
-        // allocations stay), so a file copy would cost memory proportional to
-        // the file.
+        // Multi-chunk write: build range plan without pre-copying payloads.
+        var plan: [(lba: UInt64, bytes: Range<Data.Index>)] = []
+        plan.reserveCapacity(max(1, (totalBlocks + blocksPerChunk - 1) / blocksPerChunk))
+        var lba = firstLBA
+        var cursor = data.startIndex
+        var remaining = totalBlocks
+        while remaining > 0 {
+            let blocks = min(remaining, blocksPerChunk)
+            let byteLen = blocks * bs
+            plan.append((lba, cursor ..< cursor + byteLen))
+            lba += UInt64(blocks)
+            cursor += byteLen
+            remaining -= blocks
+        }
+
+        if let sched = ctx.scheduler {
+            let normalizeForCache = updateCacheHook != nil
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                var next = 0
+                func addNext() {
+                    let chunk = plan[next]
+                    next += 1
+                    group.addTask { [self] in
+                        let slice = normalizeForCache ? Data(data[chunk.bytes]) : data[chunk.bytes]
+                        try await sched.scheduleWrite(
+                            lba: chunk.lba,
+                            data: slice,
+                            fua: effectiveFUA,
+                            recordRequestSize: false
+                        ) { [self] writeLBA, payload, fua in
+                            try await rawWriteChunk(lba: writeLBA, payload: payload, blockSize: bs, fua: fua)
+                        }
+                    }
+                }
+                while next < min(Self.maxChunksInFlight, plan.count) { addNext() }
+                while try await group.next() != nil {
+                    if next < plan.count { addNext() }
+                }
+            }
+            if trackTelemetry {
+                telemetry.recordRequestCompletion(
+                    kind: .write,
+                    nanoseconds: DispatchTime.now().uptimeNanoseconds &- requestStartNanos
+                )
+            }
+            return
+        }
+
+        // Bounded concurrent multi-chunk write using zero-copy Data slices
+        // (PDUSerializer reads via `withUnsafeBytes`, which is natively slice-safe).
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 var next = 0
@@ -668,14 +676,14 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
                         if trackTelemetry {
                             try await writeChunk(
                                 lba: chunk.lba,
-                                payload: Data(data[chunk.bytes]),
+                                payload: data[chunk.bytes],
                                 blockSize: bs,
                                 fua: effectiveFUA
                             )
                         } else {
                             try await rawWriteChunk(
                                 lba: chunk.lba,
-                                payload: Data(data[chunk.bytes]),
+                                payload: data[chunk.bytes],
                                 blockSize: bs,
                                 fua: effectiveFUA
                             )
@@ -845,11 +853,28 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
     static let maxChunksInFlight = 8
 
     private nonisolated func rawWriteChunk(lba: UInt64, payload: Data, blockSize bs: Int, fua: Bool) async throws {
-        let result = try await executeAbsorbingUnitAttention(SCSITask(
-            lun: lunAddress,
-            cdb: CDB.write16(lba: lba, blocks: UInt32(payload.count / bs), fua: fua),
-            direction: .write(payload)
-        ))
+        let blocks = UInt32(payload.count / bs)
+        var attempt = 0
+        let result: SCSITaskResult
+        while true {
+            let res = try await session.executeWrite16(
+                lun: lunAddress,
+                lba: lba,
+                blocks: blocks,
+                data: payload,
+                fua: fua
+            )
+            if res.isGood {
+                result = res
+                break
+            }
+            let sense = res.sense.flatMap(SenseData.init)
+            guard sense?.key == 0x06, attempt < 2 else {
+                result = res
+                break
+            }
+            attempt += 1
+        }
         guard result.isGood else {
             throw ISCSIBlockDeviceError.scsiError(
                 status: result.status, sense: result.sense.flatMap(SenseData.init))
@@ -1038,7 +1063,21 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
     }
 
     private nonisolated func rawFlush() async throws {
-        let result = try await executeAbsorbingUnitAttention(SCSITask(lun: lunAddress, cdb: CDB.synchronizeCache16()))
+        var attempt = 0
+        let result: SCSITaskResult
+        while true {
+            let res = try await session.executeSynchronizeCache16(lun: lunAddress)
+            if res.isGood {
+                result = res
+                break
+            }
+            let sense = res.sense.flatMap(SenseData.init)
+            guard sense?.key == 0x06, attempt < 2 else {
+                result = res
+                break
+            }
+            attempt += 1
+        }
         guard result.isGood else {
             throw ISCSIBlockDeviceError.scsiError(status: result.status, sense: result.sense.flatMap(SenseData.init))
         }
@@ -1079,12 +1118,12 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
         )
     }
 
-    private nonisolated func validate(offset: UInt64, length: Int, blockSize: Int, capacity: UInt64) throws {
+    private nonisolated func validate(offset: UInt64, length: Int, blockSize: Int, capacity: UInt64) throws -> (firstLBA: UInt64, totalBlocks: Int) {
         guard blockSize > 0, length >= 0 else {
             throw BlockDeviceError.misaligned(offset: offset, length: length, blockSize: blockSize)
         }
         let lba: UInt64
-        let blocks: UInt32
+        let blocks: Int
         if (blockSize & (blockSize - 1)) == 0 {
             let mask = UInt64(blockSize - 1)
             let shift = blockSize.trailingZeroBitCount
@@ -1092,16 +1131,17 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
                 throw BlockDeviceError.misaligned(offset: offset, length: length, blockSize: blockSize)
             }
             lba = offset >> shift
-            blocks = UInt32(length >> shift)
+            blocks = length >> shift
         } else {
             guard offset % UInt64(blockSize) == 0, length % blockSize == 0 else {
                 throw BlockDeviceError.misaligned(offset: offset, length: length, blockSize: blockSize)
             }
             lba = offset / UInt64(blockSize)
-            blocks = UInt32(length / blockSize)
+            blocks = length / blockSize
         }
-        guard lba + UInt64(blocks) <= capacity else {
-            throw BlockDeviceError.outOfRange(lba: lba, blocks: blocks, capacity: capacity)
+        guard lba <= capacity, UInt64(blocks) <= capacity - lba else {
+            throw BlockDeviceError.outOfRange(lba: lba, blocks: UInt32(clamping: blocks), capacity: capacity)
         }
+        return (lba, blocks)
     }
 }

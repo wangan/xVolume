@@ -207,15 +207,26 @@ public enum NVMeCommands {
 
     public static func read(commandID: UInt16, nsid: UInt32, slba: UInt64, blocks: UInt32, blockSize: Int, fua: Bool = false) -> SQE {
         precondition(blocks >= 1 && blocks <= 0x1_0000, "NLB is a 16-bit 0's-based field")
-        var sqe = SQE()
-        sqe.opcode = NVMeOpcode.NVM.read
-        sqe.commandID = commandID
-        sqe.nsid = nsid
-        sqe.sgl = .transport(length: blocks * UInt32(blockSize))
-        sqe.bytes.setLE64(slba, 40)
-        sqe.bytes.setLE16(UInt16(blocks - 1), 48)
-        sqe.bytes.setLE16(fua ? 0x4000 : 0, 50)
-        return sqe
+        var bytes = Data(count: SQE.size)
+        bytes.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            base.storeBytes(of: NVMeOpcode.NVM.read, toByteOffset: 0, as: UInt8.self)
+            base.storeBytes(of: UInt8(0x40), toByteOffset: 1, as: UInt8.self) // PSDT = SGL
+            var cid = commandID.littleEndian
+            var ns = nsid.littleEndian
+            var len = (blocks &* UInt32(blockSize)).littleEndian
+            var lba = slba.littleEndian
+            var nlb = UInt16(blocks - 1).littleEndian
+            var ctrl = (fua ? UInt16(0x4000) : UInt16(0)).littleEndian
+            withUnsafeBytes(of: &cid) { base.advanced(by: 2).copyMemory(from: $0.baseAddress!, byteCount: 2) }
+            withUnsafeBytes(of: &ns) { base.advanced(by: 4).copyMemory(from: $0.baseAddress!, byteCount: 4) }
+            withUnsafeBytes(of: &len) { base.advanced(by: 32).copyMemory(from: $0.baseAddress!, byteCount: 4) }
+            base.storeBytes(of: UInt8(0x5A), toByteOffset: 39, as: UInt8.self) // Transport SGL
+            withUnsafeBytes(of: &lba) { base.advanced(by: 40).copyMemory(from: $0.baseAddress!, byteCount: 8) }
+            withUnsafeBytes(of: &nlb) { base.advanced(by: 48).copyMemory(from: $0.baseAddress!, byteCount: 2) }
+            withUnsafeBytes(of: &ctrl) { base.advanced(by: 50).copyMemory(from: $0.baseAddress!, byteCount: 2) }
+        }
+        return try! SQE(bytes: bytes)
     }
 
     /// Write with optional Force Unit Access (CDW12 bit 30, i.e. bit 14 of
@@ -224,24 +235,40 @@ public enum NVMeCommands {
     public static func write(commandID: UInt16, nsid: UInt32, slba: UInt64, blocks: UInt32,
                              blockSize: Int, fua: Bool, inCapsule: Bool) -> SQE {
         precondition(blocks >= 1 && blocks <= 0x1_0000, "NLB is a 16-bit 0's-based field")
-        var sqe = SQE()
-        sqe.opcode = NVMeOpcode.NVM.write
-        sqe.commandID = commandID
-        sqe.nsid = nsid
-        let length = blocks * UInt32(blockSize)
-        sqe.sgl = inCapsule ? .inCapsule(length: length) : .transport(length: length)
-        sqe.bytes.setLE64(slba, 40)
-        sqe.bytes.setLE16(UInt16(blocks - 1), 48)
-        sqe.bytes.setLE16(fua ? 0x4000 : 0, 50)
-        return sqe
+        var bytes = Data(count: SQE.size)
+        bytes.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            base.storeBytes(of: NVMeOpcode.NVM.write, toByteOffset: 0, as: UInt8.self)
+            base.storeBytes(of: UInt8(0x40), toByteOffset: 1, as: UInt8.self) // PSDT = SGL
+            var cid = commandID.littleEndian
+            var ns = nsid.littleEndian
+            var len = (blocks &* UInt32(blockSize)).littleEndian
+            var lba = slba.littleEndian
+            var nlb = UInt16(blocks - 1).littleEndian
+            var ctrl = (fua ? UInt16(0x4000) : UInt16(0)).littleEndian
+            withUnsafeBytes(of: &cid) { base.advanced(by: 2).copyMemory(from: $0.baseAddress!, byteCount: 2) }
+            withUnsafeBytes(of: &ns) { base.advanced(by: 4).copyMemory(from: $0.baseAddress!, byteCount: 4) }
+            withUnsafeBytes(of: &len) { base.advanced(by: 32).copyMemory(from: $0.baseAddress!, byteCount: 4) }
+            base.storeBytes(of: UInt8(inCapsule ? 0x01 : 0x5A), toByteOffset: 39, as: UInt8.self)
+            withUnsafeBytes(of: &lba) { base.advanced(by: 40).copyMemory(from: $0.baseAddress!, byteCount: 8) }
+            withUnsafeBytes(of: &nlb) { base.advanced(by: 48).copyMemory(from: $0.baseAddress!, byteCount: 2) }
+            withUnsafeBytes(of: &ctrl) { base.advanced(by: 50).copyMemory(from: $0.baseAddress!, byteCount: 2) }
+        }
+        return try! SQE(bytes: bytes)
     }
 
     public static func flush(commandID: UInt16, nsid: UInt32) -> SQE {
-        var sqe = SQE()
-        sqe.opcode = NVMeOpcode.NVM.flush
-        sqe.commandID = commandID
-        sqe.nsid = nsid
-        sqe.sgl = .transport(length: 0)
-        return sqe
+        var bytes = Data(count: SQE.size)
+        bytes.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            base.storeBytes(of: NVMeOpcode.NVM.flush, toByteOffset: 0, as: UInt8.self)
+            base.storeBytes(of: UInt8(0x40), toByteOffset: 1, as: UInt8.self)
+            var cid = commandID.littleEndian
+            var ns = nsid.littleEndian
+            withUnsafeBytes(of: &cid) { base.advanced(by: 2).copyMemory(from: $0.baseAddress!, byteCount: 2) }
+            withUnsafeBytes(of: &ns) { base.advanced(by: 4).copyMemory(from: $0.baseAddress!, byteCount: 4) }
+            base.storeBytes(of: UInt8(0x5A), toByteOffset: 39, as: UInt8.self)
+        }
+        return try! SQE(bytes: bytes)
     }
 }

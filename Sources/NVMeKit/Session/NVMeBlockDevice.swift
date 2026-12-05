@@ -95,12 +95,10 @@ public actor NVMeBlockDevice: BlockDeviceBackend {
 
     public nonisolated func read(offset: UInt64, length: Int, options: IOPersistenceOptions) async throws -> Data {
         let (bs, count) = try await readCapacity()
-        try Self.validate(offset: offset, length: length, blockSize: bs, capacity: count)
+        let (firstLBA, totalBlocks) = try Self.validate(offset: offset, length: length, blockSize: bs, capacity: count)
         guard length > 0 else { return Data() }
         let effectiveMax = effectiveMaxTransferBytes(cap: options.maxTransferCapBytes)
-        let blocksPerChunk = max(1, effectiveMax / bs)
-        let firstLBA = offset / UInt64(bs)
-        let totalBlocks = length / bs
+        let blocksPerChunk = max(1, Self.blocksForBytes(effectiveMax, blockSize: bs))
 
         if totalBlocks <= blocksPerChunk {
             return try await readChunk(lba: firstLBA, blocks: totalBlocks, blockSize: bs, fua: options.forceUnitAccess)
@@ -141,9 +139,14 @@ public actor NVMeBlockDevice: BlockDeviceBackend {
     }
 
     private nonisolated func readChunk(lba: UInt64, blocks: Int, blockSize bs: Int, fua: Bool = false) async throws -> Data {
-        let completion = try await controller.execute(
-            NVMeCommands.read(commandID: 0, nsid: nsid, slba: lba, blocks: UInt32(blocks), blockSize: bs, fua: fua),
-            expectedRead: blocks * bs)
+        let completion = try await controller.executeBlockIO(
+            opcode: NVMeOpcode.NVM.read,
+            nsid: nsid,
+            slba: lba,
+            blocks: UInt32(blocks),
+            fua: fua,
+            expectedRead: blocks * bs
+        )
         return completion.data
     }
 
@@ -161,27 +164,26 @@ public actor NVMeBlockDevice: BlockDeviceBackend {
     public nonisolated func write(offset: UInt64, data: Data, options: IOPersistenceOptions) async throws {
         let effectiveFUA = writeThrough || options.forceUnitAccess
         let (bs, count) = try await readCapacity()
-        try Self.validate(offset: offset, length: data.count, blockSize: bs, capacity: count)
+        let (firstLBA, totalBlocks) = try Self.validate(offset: offset, length: data.count, blockSize: bs, capacity: count)
         guard !data.isEmpty else { return }
         let effectiveMax = effectiveMaxTransferBytes(cap: options.maxTransferCapBytes)
-        let blocksPerChunk = max(1, effectiveMax / bs)
-        let totalBlocks = data.count / bs
+        let blocksPerChunk = max(1, Self.blocksForBytes(effectiveMax, blockSize: bs))
 
         if totalBlocks <= blocksPerChunk {
-            try await writeChunk(lba: offset / UInt64(bs), payload: data, blockSize: bs, fua: effectiveFUA)
+            try await writeChunk(lba: firstLBA, blocks: totalBlocks, payload: data, fua: effectiveFUA)
             return
         }
 
         let chunkCount = (totalBlocks + blocksPerChunk - 1) / blocksPerChunk
-        var plan: [(lba: UInt64, bytes: Range<Data.Index>)] = []
+        var plan: [(lba: UInt64, blocks: Int, bytes: Range<Data.Index>)] = []
         plan.reserveCapacity(chunkCount)
-        var lba = offset / UInt64(bs)
+        var lba = firstLBA
         var cursor = data.startIndex
         var remaining = totalBlocks
         while remaining > 0 {
             let blocks = min(remaining, blocksPerChunk)
             let byteLen = blocks * bs
-            plan.append((lba, cursor ..< cursor + byteLen))
+            plan.append((lba, blocks, cursor ..< cursor + byteLen))
             lba += UInt64(blocks)
             cursor += byteLen
             remaining -= blocks
@@ -195,7 +197,7 @@ public actor NVMeBlockDevice: BlockDeviceBackend {
                 group.addTask { [self] in
                     // Pass zero-copy Data slice directly; NVMeQueue and
                     // NVMeTCPSerializer handle non-zero startIndex slices natively.
-                    try await self.writeChunk(lba: chunk.lba, payload: data[chunk.bytes], blockSize: bs, fua: effectiveFUA)
+                    try await self.writeChunk(lba: chunk.lba, blocks: chunk.blocks, payload: data[chunk.bytes], fua: effectiveFUA)
                 }
             }
             while next < min(Self.maxChunksInFlight, plan.count) { addNext() }
@@ -208,29 +210,60 @@ public actor NVMeBlockDevice: BlockDeviceBackend {
     /// Commands one request may have outstanding; the same bound as iSCSI.
     public static let maxChunksInFlight = 8
 
-    private nonisolated func writeChunk(lba: UInt64, payload: Data, blockSize bs: Int, fua: Bool) async throws {
-        _ = try await controller.execute(
-            NVMeCommands.write(commandID: 0, nsid: nsid, slba: lba, blocks: UInt32(payload.count / bs),
-                               blockSize: bs, fua: fua, inCapsule: false),
-            data: payload)
+    private nonisolated func writeChunk(lba: UInt64, blocks: Int, payload: Data, fua: Bool) async throws {
+        _ = try await controller.executeBlockIO(
+            opcode: NVMeOpcode.NVM.write,
+            nsid: nsid,
+            slba: lba,
+            blocks: UInt32(blocks),
+            fua: fua,
+            data: payload
+        )
     }
 
     public nonisolated func flush() async throws {
-        _ = try await controller.execute(NVMeCommands.flush(commandID: 0, nsid: nsid))
+        _ = try await controller.executeBlockIO(
+            opcode: NVMeOpcode.NVM.flush,
+            nsid: nsid,
+            slba: 0,
+            blocks: 0,
+            fua: false
+        )
     }
 
-    private static func validate(offset: UInt64, length: Int, blockSize: Int, capacity: UInt64) throws {
-        guard blockSize > 0,
-              offset % UInt64(blockSize) == 0,
-              length % blockSize == 0,
-              length >= 0
-        else {
+    @inline(__always)
+    private static func blocksForBytes(_ bytes: Int, blockSize: Int) -> Int {
+        if (blockSize & (blockSize - 1)) == 0 {
+            return bytes >> blockSize.trailingZeroBitCount
+        }
+        return bytes / blockSize
+    }
+
+    @inline(__always)
+    private static func validate(offset: UInt64, length: Int, blockSize: Int, capacity: UInt64) throws -> (firstLBA: UInt64, totalBlocks: Int) {
+        guard blockSize > 0, length >= 0 else {
             throw BlockDeviceError.misaligned(offset: offset, length: length, blockSize: blockSize)
         }
-        let lba = offset / UInt64(blockSize)
-        let blocks = UInt32(length / blockSize)
-        guard UInt64(lba) + UInt64(blocks) <= capacity else {
-            throw BlockDeviceError.outOfRange(lba: lba, blocks: blocks, capacity: capacity)
+        let lba: UInt64
+        let totalBlocks: Int
+        if (blockSize & (blockSize - 1)) == 0 {
+            let shift = blockSize.trailingZeroBitCount
+            let mask = UInt64(blockSize - 1)
+            guard (offset & mask) == 0, (length & (blockSize - 1)) == 0 else {
+                throw BlockDeviceError.misaligned(offset: offset, length: length, blockSize: blockSize)
+            }
+            lba = offset >> shift
+            totalBlocks = length >> shift
+        } else {
+            guard offset % UInt64(blockSize) == 0, length % blockSize == 0 else {
+                throw BlockDeviceError.misaligned(offset: offset, length: length, blockSize: blockSize)
+            }
+            lba = offset / UInt64(blockSize)
+            totalBlocks = length / blockSize
         }
+        guard lba <= capacity, UInt64(totalBlocks) <= capacity - lba else {
+            throw BlockDeviceError.outOfRange(lba: lba, blocks: UInt32(clamping: totalBlocks), capacity: capacity)
+        }
+        return (lba, totalBlocks)
     }
 }

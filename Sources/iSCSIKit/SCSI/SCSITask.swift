@@ -1,6 +1,66 @@
 import Foundation
 import XVolumeCore
 
+/// Stack-allocated 16-byte CDB for hot-path block commands (`READ(16)`,
+/// `WRITE(16)`, `SYNCHRONIZE CACHE(16)`), avoiding Foundation's >14-byte
+/// `Data` heap allocation on every I/O while keeping exact wire bytes.
+package struct InlineCDB16: Sendable {
+    package var raw: (UInt64, UInt64)
+    package let opcode: UInt8
+
+    @inline(__always)
+    package static func read16(lba: UInt64, blocks: UInt32, fua: Bool = false) -> InlineCDB16 {
+        var storage: (UInt64, UInt64) = (0, 0)
+        withUnsafeMutableBytes(of: &storage) { buf in
+            let base = buf.baseAddress!
+            buf[0] = 0x88
+            buf[1] = fua ? 0x08 : 0x00
+            var beLBA = lba.bigEndian
+            withUnsafeBytes(of: &beLBA) { base.advanced(by: 2).copyMemory(from: $0.baseAddress!, byteCount: 8) }
+            var beBlocks = blocks.bigEndian
+            withUnsafeBytes(of: &beBlocks) { base.advanced(by: 10).copyMemory(from: $0.baseAddress!, byteCount: 4) }
+        }
+        return InlineCDB16(raw: storage, opcode: 0x88)
+    }
+
+    @inline(__always)
+    package static func write16(lba: UInt64, blocks: UInt32, fua: Bool = false) -> InlineCDB16 {
+        var storage: (UInt64, UInt64) = (0, 0)
+        withUnsafeMutableBytes(of: &storage) { buf in
+            let base = buf.baseAddress!
+            buf[0] = 0x8A
+            buf[1] = fua ? 0x08 : 0x00
+            var beLBA = lba.bigEndian
+            withUnsafeBytes(of: &beLBA) { base.advanced(by: 2).copyMemory(from: $0.baseAddress!, byteCount: 8) }
+            var beBlocks = blocks.bigEndian
+            withUnsafeBytes(of: &beBlocks) { base.advanced(by: 10).copyMemory(from: $0.baseAddress!, byteCount: 4) }
+        }
+        return InlineCDB16(raw: storage, opcode: 0x8A)
+    }
+
+    @inline(__always)
+    package static func synchronizeCache16(lba: UInt64 = 0, blocks: UInt32 = 0) -> InlineCDB16 {
+        var storage: (UInt64, UInt64) = (0, 0)
+        withUnsafeMutableBytes(of: &storage) { buf in
+            let base = buf.baseAddress!
+            buf[0] = 0x91
+            var beLBA = lba.bigEndian
+            withUnsafeBytes(of: &beLBA) { base.advanced(by: 2).copyMemory(from: $0.baseAddress!, byteCount: 8) }
+            var beBlocks = blocks.bigEndian
+            withUnsafeBytes(of: &beBlocks) { base.advanced(by: 10).copyMemory(from: $0.baseAddress!, byteCount: 4) }
+        }
+        return InlineCDB16(raw: storage, opcode: 0x91)
+    }
+
+    @inline(__always)
+    package func copyBytes(to dst: UnsafeMutableRawPointer) {
+        var copy = raw
+        withUnsafeBytes(of: &copy) { src in
+            dst.copyMemory(from: src.baseAddress!, byteCount: 16)
+        }
+    }
+}
+
 /// One SCSI task as submitted to a session: CDB + data direction.
 public struct SCSITask: Sendable {
     public enum Direction: Sendable, Equatable {

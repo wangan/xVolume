@@ -5,7 +5,7 @@ import os
 
 /// TCP transport over Network.framework for a real remote storage connection.
 /// Used by the daemon and by `xvolctl` against a live target.
-public final class NetworkTransport: BatchSendTransport, ConnectionPathReporting, @unchecked Sendable {
+public final class NetworkTransport: DirectAsyncSendTransport, ConnectionPathReporting, @unchecked Sendable {
     private let connection: NWConnection
     private let queue = DispatchQueue(label: "io.wangan.xvolume.transport", qos: .userInitiated)
     /// Maximum bytes drained per `NWConnection.receive` call. Sized at 512 KiB
@@ -14,6 +14,14 @@ public final class NetworkTransport: BatchSendTransport, ConnectionPathReporting
     /// transfers land in a single kernel receive instead of splitting into
     /// 262,144 B + 48 B across two continuations.
     static let receiveChunkSize = 512 * 1024
+    /// Multi-frame batches at or above this byte size are submitted via
+    /// zero-copy `DispatchData` scatter-gather instead of copying payloads
+    /// into a fresh contiguous `Data` buffer.
+    static let zeroCopyBatchThreshold = 64 * 1024
+    /// Up to 4 concurrent in-flight `NWConnection.send` submissions keep the
+    /// TCP send pipeline saturated without waiting for `.contentProcessed`
+    /// round-trips between consecutive batches.
+    package var maxPipelinedSends: Int { 4 }
     /// The interface this connection ended up on, and whether a pin fell
     /// back. Written inside `connect`, before the transport is handed out,
     /// and never again.
@@ -77,13 +85,16 @@ public final class NetworkTransport: BatchSendTransport, ConnectionPathReporting
     /// succeeded, and every connection ran with Nagle on and keepalive off.
     static func connectionParameters() -> NWParameters {
         let tcp = NWProtocolTCP.Options()
-        tcp.noDelay = true // iSCSI PDUs are latency-sensitive; disable Nagle
+        tcp.noDelay = true // iSCSI/NVMe PDUs are latency-sensitive; disable Nagle
+        tcp.disableAckStretching = true // avoid delayed-ACK stalls on small 4 KiB / R2T exchanges
         tcp.enableKeepalive = true
         tcp.keepaliveIdle = 30
         let params = NWParameters(tls: nil, tcp: tcp)
         // SAN transports (iSCSI / NVMe/TCP) never traverse HTTP/SOCKS system proxies;
         // skipping proxy resolution also avoids PAC lookup stalls during connect.
         params.preferNoProxies = true
+        // Prioritize interactive block-storage traffic over bulk background flows.
+        params.serviceClass = .responsiveData
         return params
     }
 
@@ -209,6 +220,102 @@ public final class NetworkTransport: BatchSendTransport, ConnectionPathReporting
         }
     }
 
+    /// Copies small/medium frame batches directly into one `malloc`-backed `Data`
+    /// so `NWConnection.send` processes a single contiguous segment with minimal
+    /// per-frame overhead.
+    private static func coalesceFrames(_ frames: [Data], totalBytes: Int) -> Data {
+        var actualBytes = 0
+        for frame in frames { actualBytes += frame.count }
+        guard actualBytes > 0 else { return Data() }
+        guard let ptr = malloc(actualBytes) else {
+            var fallback = Data(capacity: actualBytes)
+            for frame in frames { fallback.append(frame) }
+            return fallback
+        }
+        var offset = 0
+        for frame in frames {
+            let count = frame.count
+            if count > 0 {
+                frame.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        ptr.advanced(by: offset).copyMemory(from: base, byteCount: count)
+                    }
+                }
+                offset += count
+            }
+        }
+        return Data(bytesNoCopy: ptr, count: actualBytes, deallocator: .free)
+    }
+
+    /// Immutable `NSData` lifetime keeper for zero-copy `DispatchData`
+    /// scatter-gather deallocators under Swift 6 strict concurrency.
+    private final class RetainedNSData: @unchecked Sendable {
+        let storage: NSData
+        init(_ storage: NSData) { self.storage = storage }
+    }
+
+    /// Zero-copy `DispatchData` scatter-gather over large multi-frame batches:
+    /// retains each frame's `NSData` storage via `enumerateBytes` (handling
+    /// slices, inline `Data`, and discontiguous buffers safely) until the
+    /// kernel finishes transmitting, avoiding a multi-hundred-KiB copy.
+    private static func buildBatchDispatchData(from frames: [Data]) -> DispatchData {
+        var combined = DispatchData.empty
+        for frame in frames {
+            guard !frame.isEmpty else { continue }
+            let ns = frame as NSData
+            let retained = RetainedNSData(ns)
+            ns.enumerateBytes { ptr, range, _ in
+                guard range.length > 0 else { return }
+                let chunk = DispatchData(
+                    bytesNoCopy: UnsafeRawBufferPointer(start: ptr, count: range.length),
+                    deallocator: .custom(nil) {
+                        withExtendedLifetime(retained) {}
+                    }
+                )
+                combined.append(chunk)
+            }
+        }
+        return combined
+    }
+
+    package func enqueueDirectSend(_ data: Data, completion: @escaping @Sendable ((any Error)?) -> Void) {
+        connection.send(content: data, completion: .contentProcessed { error in
+            if let error {
+                completion(TransportError.connectFailed("\(error)"))
+            } else {
+                completion(nil)
+            }
+        })
+    }
+
+    package func enqueueDirectSendBatch(
+        _ frames: [Data],
+        totalBytes: Int,
+        completion: @escaping @Sendable ((any Error)?) -> Void
+    ) {
+        guard !frames.isEmpty else {
+            completion(nil)
+            return
+        }
+        if frames.count == 1 {
+            enqueueDirectSend(frames[0], completion: completion)
+            return
+        }
+        if totalBytes >= Self.zeroCopyBatchThreshold {
+            let gathered = Self.buildBatchDispatchData(from: frames)
+            connection.send(content: gathered, completion: .contentProcessed { error in
+                if let error {
+                    completion(TransportError.connectFailed("\(error)"))
+                } else {
+                    completion(nil)
+                }
+            })
+            return
+        }
+        let coalesced = Self.coalesceFrames(frames, totalBytes: totalBytes)
+        enqueueDirectSend(coalesced, completion: completion)
+    }
+
     public func sendBatch(_ frames: [Data]) async throws {
         guard !frames.isEmpty else { return }
         if frames.count == 1 {
@@ -219,11 +326,29 @@ public final class NetworkTransport: BatchSendTransport, ConnectionPathReporting
         for frame in frames {
             totalBytes += frame.count
         }
-        var coalesced = Data(capacity: totalBytes)
-        for frame in frames {
-            coalesced.append(frame)
+        if totalBytes >= Self.zeroCopyBatchThreshold {
+            let connection = self.connection
+            let gathered = Self.buildBatchDispatchData(from: frames)
+            try await withTaskCancellationHandler {
+                try await withUnsafeThrowingContinuation { (c: UnsafeContinuation<Void, any Error>) in
+                    if Task.isCancelled {
+                        c.resume(throwing: CancellationError())
+                        return
+                    }
+                    connection.send(content: gathered, completion: .contentProcessed { error in
+                        if let error {
+                            c.resume(throwing: TransportError.connectFailed("\(error)"))
+                        } else {
+                            c.resume()
+                        }
+                    })
+                }
+            } onCancel: {
+                connection.cancel()
+            }
+            return
         }
-        try await send(coalesced)
+        try await send(Self.coalesceFrames(frames, totalBytes: totalBytes))
     }
 
     public func receive() async throws -> Data? {

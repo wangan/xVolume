@@ -84,42 +84,61 @@ public struct PDUSerializer: Sendable {
         let headerLen = 48 + ahsLen
         let paddedDataLen = padded4(dataLen)
         let padLen = paddedDataLen - dataLen
-        var out = Data(capacity: wireLength(ahsLength: ahsLen, dataLength: dataLen))
+        let total = wireLength(ahsLength: ahsLen, dataLength: dataLen)
 
-        // Append BHS directly and patch TotalAHSLength / DataSegmentLength in
-        // place inside `out`, avoiding a CoW copy of `raw.bhs`.
-        out.append(raw.bhs)
-        out.setU8(UInt8(ahsLen / 4), 4)
-        out.setBE24(UInt32(dataLen), 5)
-        if ahsLen > 0 {
-            out.append(raw.ahs)
-        }
-        if digests.headerDigest {
-            let hdrCRC = out.withUnsafeBytes { rawBuf in
-                CRC32C.checksum(UnsafeRawBufferPointer(start: rawBuf.baseAddress, count: headerLen))
-            }
-            CRC32C.appendWireBytes(hdrCRC, to: &out)
-        }
-        if dataLen > 0 {
-            let dataStart = out.count
-            out.append(raw.data)
-            if padLen > 0 {
-                var zeros: (UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0)
-                withUnsafeBytes(of: &zeros) { z in
-                    out.append(contentsOf: UnsafeRawBufferPointer(start: z.baseAddress, count: padLen))
+        return Self.allocateWireBuffer(byteCount: total) { base in
+            raw.bhs.withUnsafeBytes { bhsRaw in
+                if let src = bhsRaw.baseAddress {
+                    base.copyMemory(from: src, byteCount: 48)
                 }
             }
-            if digests.dataDigest {
-                let dataCRC = out.withUnsafeBytes { rawBuf in
-                    CRC32C.checksum(UnsafeRawBufferPointer(
-                        start: rawBuf.baseAddress!.advanced(by: dataStart),
-                        count: paddedDataLen
-                    ))
+            base.storeBytes(of: UInt8(ahsLen / 4), toByteOffset: 4, as: UInt8.self)
+            base.storeBytes(of: UInt8((dataLen >> 16) & 0xFF), toByteOffset: 5, as: UInt8.self)
+            base.storeBytes(of: UInt8((dataLen >> 8) & 0xFF), toByteOffset: 6, as: UInt8.self)
+            base.storeBytes(of: UInt8(dataLen & 0xFF), toByteOffset: 7, as: UInt8.self)
+            if ahsLen > 0 {
+                raw.ahs.withUnsafeBytes { ahsRaw in
+                    if let src = ahsRaw.baseAddress {
+                        base.advanced(by: 48).copyMemory(from: src, byteCount: ahsLen)
+                    }
                 }
-                CRC32C.appendWireBytes(dataCRC, to: &out)
+            }
+            var offset = headerLen
+            if digests.headerDigest {
+                let hdrCRC = CRC32C.checksum(UnsafeRawBufferPointer(start: base, count: headerLen))
+                Self.writeLE32(hdrCRC, to: base, at: offset)
+                offset += 4
+            }
+            if dataLen > 0 {
+                let dataDst = base.advanced(by: offset)
+                if digests.dataDigest {
+                    var running = raw.data.withUnsafeBytes { dataRaw -> UInt32 in
+                        guard let src = dataRaw.baseAddress else { return CRC32C.initial }
+                        return CRC32C.copyAndUpdate(CRC32C.initial, dst: dataDst, src: src, count: dataLen)
+                    }
+                    if padLen > 0 {
+                        let padPtr = dataDst.advanced(by: dataLen)
+                        for i in 0 ..< padLen {
+                            padPtr.storeBytes(of: UInt8(0), toByteOffset: i, as: UInt8.self)
+                        }
+                        running = CRC32C.update(running, UnsafeRawBufferPointer(start: padPtr, count: padLen))
+                    }
+                    Self.writeLE32(CRC32C.finalize(running), to: dataDst, at: paddedDataLen)
+                } else {
+                    raw.data.withUnsafeBytes { dataRaw in
+                        if let src = dataRaw.baseAddress {
+                            dataDst.copyMemory(from: src, byteCount: dataLen)
+                        }
+                    }
+                    if padLen > 0 {
+                        let padPtr = dataDst.advanced(by: dataLen)
+                        for i in 0 ..< padLen {
+                            padPtr.storeBytes(of: UInt8(0), toByteOffset: i, as: UInt8.self)
+                        }
+                    }
+                }
             }
         }
-        return out
     }
 
     public func serialize(_ pdu: some ProtocolDataUnit) -> Data {
@@ -128,45 +147,100 @@ public struct PDUSerializer: Sendable {
 
     // MARK: - Zero-intermediate-allocation hot-path serializers
 
-    /// Writes a 48-byte stack-built BHS + optional HeaderDigest + payload +
-    /// 4-byte padding + optional DataDigest directly into `out`.
     @inline(__always)
-    private func appendFramedBHS(
-        _ bhs: UnsafeRawBufferPointer,
+    private static func allocateWireBuffer(byteCount: Int, _ fill: (UnsafeMutableRawPointer) -> Void) -> Data {
+        guard byteCount > 0 else { return Data() }
+        guard let ptr = malloc(byteCount) else {
+            var fallback = Data(count: byteCount)
+            fallback.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress { fill(base) }
+            }
+            return fallback
+        }
+        fill(ptr)
+        return Data(bytesNoCopy: ptr, count: byteCount, deallocator: .free)
+    }
+
+    @inline(__always)
+    private static func writeLE32(_ value: UInt32, to base: UnsafeMutableRawPointer, at offset: Int) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { src in
+            base.advanced(by: offset).copyMemory(from: src.baseAddress!, byteCount: 4)
+        }
+    }
+
+    @inline(__always)
+    private static func writeBE32(_ value: UInt32, to base: UnsafeMutableRawPointer, at offset: Int) {
+        var be = value.bigEndian
+        withUnsafeBytes(of: &be) { src in
+            base.advanced(by: offset).copyMemory(from: src.baseAddress!, byteCount: 4)
+        }
+    }
+
+    @inline(__always)
+    private static func writeBE64(_ value: UInt64, to base: UnsafeMutableRawPointer, at offset: Int) {
+        var be = value.bigEndian
+        withUnsafeBytes(of: &be) { src in
+            base.advanced(by: offset).copyMemory(from: src.baseAddress!, byteCount: 8)
+        }
+    }
+
+    /// Writes optional HeaderDigest + payload (fused copy + CRC32C when
+    /// `dataDigest` is enabled) + 4-byte zero padding + optional DataDigest
+    /// directly after a 48-byte BHS at `pduBase`, returning total bytes written.
+    @inline(__always)
+    private func finishFramedBHS(
+        at pduBase: UnsafeMutableRawPointer,
         dataSegment: UnsafeRawBufferPointer,
-        to out: inout Data
-    ) {
-        out.append(contentsOf: bhs)
+        computeHeaderDigest: Bool = true
+    ) -> Int {
+        var offset = 48
         if digests.headerDigest {
-            CRC32C.appendWireBytes(CRC32C.checksum(bhs), to: &out)
+            if computeHeaderDigest {
+                let hdrCRC = CRC32C.checksum(UnsafeRawBufferPointer(start: pduBase, count: 48))
+                Self.writeLE32(hdrCRC, to: pduBase, at: 48)
+            }
+            offset = 52
         }
         let dataLen = dataSegment.count
         if dataLen > 0 {
             let paddedDataLen = padded4(dataLen)
             let padLen = paddedDataLen - dataLen
-            let dataStart = out.count
-            out.append(contentsOf: dataSegment)
-            if padLen > 0 {
-                var zeros: (UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0)
-                withUnsafeBytes(of: &zeros) { z in
-                    out.append(contentsOf: UnsafeRawBufferPointer(start: z.baseAddress, count: padLen))
-                }
-            }
+            let dataDst = pduBase.advanced(by: offset)
             if digests.dataDigest {
-                let dataCRC = out.withUnsafeBytes { rawBuf in
-                    CRC32C.checksum(UnsafeRawBufferPointer(
-                        start: rawBuf.baseAddress!.advanced(by: dataStart),
-                        count: paddedDataLen
-                    ))
+                var running = CRC32C.copyAndUpdate(
+                    CRC32C.initial,
+                    dst: dataDst,
+                    src: dataSegment.baseAddress!,
+                    count: dataLen
+                )
+                if padLen > 0 {
+                    let padPtr = dataDst.advanced(by: dataLen)
+                    for i in 0 ..< padLen {
+                        padPtr.storeBytes(of: UInt8(0), toByteOffset: i, as: UInt8.self)
+                    }
+                    running = CRC32C.update(running, UnsafeRawBufferPointer(start: padPtr, count: padLen))
                 }
-                CRC32C.appendWireBytes(dataCRC, to: &out)
+                Self.writeLE32(CRC32C.finalize(running), to: dataDst, at: paddedDataLen)
+                offset += paddedDataLen + 4
+            } else {
+                dataDst.copyMemory(from: dataSegment.baseAddress!, byteCount: dataLen)
+                if padLen > 0 {
+                    let padPtr = dataDst.advanced(by: dataLen)
+                    for i in 0 ..< padLen {
+                        padPtr.storeBytes(of: UInt8(0), toByteOffset: i, as: UInt8.self)
+                    }
+                }
+                offset += paddedDataLen
             }
         }
+        return offset
     }
 
     /// Serializes a `SCSICommandPDU` (and optional contiguous unsolicited
-    /// `Data-Out` burst when `InitialR2T=No`) directly into one wire `Data`
-    /// with zero intermediate `BHSBuilder` / `Data` slice allocations.
+    /// `Data-Out` burst when `InitialR2T=No`) directly into one `malloc`-backed
+    /// wire `Data` with single-pass fused copy+CRC32C and zero intermediate
+    /// allocations.
     package func serializeSCSICommand(
         immediate: Bool = false,
         read: Bool,
@@ -184,6 +258,181 @@ public struct PDUSerializer: Sendable {
         targetMRDSL: Int = 8192
     ) -> Data {
         precondition(cdb.count <= 16, "CDBs longer than 16 bytes require AHS")
+        return serializeSCSICommandCore(
+            immediate: immediate,
+            read: read,
+            write: write,
+            attribute: attribute,
+            lun: lun,
+            initiatorTaskTag: initiatorTaskTag,
+            expectedDataTransferLength: expectedDataTransferLength,
+            cmdSN: cmdSN,
+            expStatSN: expStatSN,
+            writeCDB: { dst in
+                if !cdb.isEmpty {
+                    cdb.withUnsafeBytes { cdbRaw in
+                        if let src = cdbRaw.baseAddress {
+                            dst.copyMemory(from: src, byteCount: cdb.count)
+                        }
+                    }
+                }
+            },
+            writeData: writeData,
+            immediateLength: immediateLength,
+            unsolicitedEnd: unsolicitedEnd,
+            targetMRDSL: targetMRDSL,
+            computeHeaderDigest: true
+        )
+    }
+
+    /// Zero-CDB-allocation overload accepting stack-inline `InlineCDB16`.
+    package func serializeSCSICommand(
+        immediate: Bool = false,
+        read: Bool,
+        write: Bool,
+        attribute: SCSICommandPDU.TaskAttribute,
+        lun: UInt64,
+        initiatorTaskTag: UInt32,
+        expectedDataTransferLength: UInt32,
+        cmdSN: UInt32,
+        expStatSN: UInt32,
+        cdb16: InlineCDB16,
+        writeData: Data? = nil,
+        immediateLength: Int = 0,
+        unsolicitedEnd: Int = 0,
+        targetMRDSL: Int = 8192
+    ) -> Data {
+        serializeSCSICommandCore(
+            immediate: immediate,
+            read: read,
+            write: write,
+            attribute: attribute,
+            lun: lun,
+            initiatorTaskTag: initiatorTaskTag,
+            expectedDataTransferLength: expectedDataTransferLength,
+            cmdSN: cmdSN,
+            expStatSN: expStatSN,
+            writeCDB: { dst in cdb16.copyBytes(to: dst) },
+            writeData: writeData,
+            immediateLength: immediateLength,
+            unsolicitedEnd: unsolicitedEnd,
+            targetMRDSL: targetMRDSL,
+            computeHeaderDigest: true
+        )
+    }
+
+    /// Phase 1 of lock-split write serialization: builds the entire wire buffer
+    /// (including fused payload copy + DataDigest for ImmediateData and any
+    /// unsolicited Data-Out tail) OUTSIDE `ISCSIConnection`'s hot lock, leaving
+    /// only ITT/CmdSN/ExpStatSN (+ 48-byte HeaderDigest) to be stamped under
+    /// lock in ~40 ns via `stampPreparedSCSICommand`.
+    package func prepareSCSICommandWire(
+        read: Bool,
+        write: Bool,
+        attribute: SCSICommandPDU.TaskAttribute,
+        lun: UInt64,
+        expectedDataTransferLength: UInt32,
+        cdb: Data? = nil,
+        cdb16: InlineCDB16? = nil,
+        writeData: Data,
+        immediateLength: Int,
+        unsolicitedEnd: Int,
+        targetMRDSL: Int
+    ) -> Data {
+        if let cdb {
+            precondition(cdb.count <= 16, "CDBs longer than 16 bytes require AHS")
+        }
+        return serializeSCSICommandCore(
+            immediate: false,
+            read: read,
+            write: write,
+            attribute: attribute,
+            lun: lun,
+            initiatorTaskTag: 0,
+            expectedDataTransferLength: expectedDataTransferLength,
+            cmdSN: 0,
+            expStatSN: 0,
+            writeCDB: { dst in
+                if let cdb16 {
+                    cdb16.copyBytes(to: dst)
+                } else if let cdb, !cdb.isEmpty {
+                    cdb.withUnsafeBytes { cdbRaw in
+                        if let src = cdbRaw.baseAddress {
+                            dst.copyMemory(from: src, byteCount: cdb.count)
+                        }
+                    }
+                }
+            },
+            writeData: writeData,
+            immediateLength: immediateLength,
+            unsolicitedEnd: unsolicitedEnd,
+            targetMRDSL: targetMRDSL,
+            computeHeaderDigest: false
+        )
+    }
+
+    /// Phase 2 of lock-split write serialization: stamps `itt`, `cmdSN`,
+    /// `expStatSN` (and optional 48-byte HeaderDigest on the command PDU and
+    /// any unsolicited Data-Out PDUs) in-place inside a uniquely-owned wire
+    /// buffer prepared by `prepareSCSICommandWire`.
+    package func stampPreparedSCSICommand(
+        _ wire: inout Data,
+        initiatorTaskTag: UInt32,
+        cmdSN: UInt32,
+        expStatSN: UInt32,
+        immediateLength: Int,
+        unsolicitedEnd: Int,
+        targetMRDSL: Int
+    ) {
+        let headerDigest = digests.headerDigest
+        let chunkSize = max(1, targetMRDSL)
+        wire.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            Self.writeBE32(initiatorTaskTag, to: base, at: 16)
+            Self.writeBE32(cmdSN, to: base, at: 24)
+            Self.writeBE32(expStatSN, to: base, at: 28)
+            if headerDigest {
+                let hdrCRC = CRC32C.checksum(UnsafeRawBufferPointer(start: base, count: 48))
+                Self.writeLE32(hdrCRC, to: base, at: 48)
+            }
+            if unsolicitedEnd > immediateLength {
+                var pduOffset = wireLength(dataLength: immediateLength)
+                var dataOff = immediateLength
+                while dataOff < unsolicitedEnd {
+                    let end = min(dataOff + chunkSize, unsolicitedEnd)
+                    let segLen = end - dataOff
+                    let pduBase = base.advanced(by: pduOffset)
+                    Self.writeBE32(initiatorTaskTag, to: pduBase, at: 16)
+                    Self.writeBE32(expStatSN, to: pduBase, at: 28)
+                    if headerDigest {
+                        let hdrCRC = CRC32C.checksum(UnsafeRawBufferPointer(start: pduBase, count: 48))
+                        Self.writeLE32(hdrCRC, to: pduBase, at: 48)
+                    }
+                    pduOffset += wireLength(dataLength: segLen)
+                    dataOff = end
+                }
+            }
+        }
+    }
+
+    @inline(__always)
+    private func serializeSCSICommandCore(
+        immediate: Bool,
+        read: Bool,
+        write: Bool,
+        attribute: SCSICommandPDU.TaskAttribute,
+        lun: UInt64,
+        initiatorTaskTag: UInt32,
+        expectedDataTransferLength: UInt32,
+        cmdSN: UInt32,
+        expStatSN: UInt32,
+        writeCDB: (UnsafeMutableRawPointer) -> Void,
+        writeData: Data?,
+        immediateLength: Int,
+        unsolicitedEnd: Int,
+        targetMRDSL: Int,
+        computeHeaderDigest: Bool
+    ) -> Data {
         let hasUnsolicitedTail = writeData != nil && unsolicitedEnd > immediateLength
         let chunkSize = max(1, targetMRDSL)
 
@@ -197,58 +446,58 @@ public struct PDUSerializer: Sendable {
             }
         }
 
-        var out = Data(capacity: totalWire)
-        var bhsStorage: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0, 0)
-        withUnsafeMutableBytes(of: &bhsStorage) { buf in
-            buf[0] = Opcode.scsiCommand.rawValue | (immediate ? 0x40 : 0)
+        return Self.allocateWireBuffer(byteCount: totalWire) { base in
+            memset(base, 0, 48)
+            base.storeBytes(of: Opcode.scsiCommand.rawValue | (immediate ? 0x40 : 0), toByteOffset: 0, as: UInt8.self)
             let finalBit: UInt8 = hasUnsolicitedTail ? 0x00 : 0x80
-            buf[1] = finalBit | (read ? 0x40 : 0) | (write ? 0x20 : 0) | attribute.rawValue
-            buf[5] = UInt8((immediateLength >> 16) & 0xFF)
-            buf[6] = UInt8((immediateLength >> 8) & 0xFF)
-            buf[7] = UInt8(immediateLength & 0xFF)
-            buf.storeBytes(of: lun.bigEndian, toByteOffset: 8, as: UInt64.self)
-            buf.storeBytes(of: initiatorTaskTag.bigEndian, toByteOffset: 16, as: UInt32.self)
-            buf.storeBytes(of: expectedDataTransferLength.bigEndian, toByteOffset: 20, as: UInt32.self)
-            buf.storeBytes(of: cmdSN.bigEndian, toByteOffset: 24, as: UInt32.self)
-            buf.storeBytes(of: expStatSN.bigEndian, toByteOffset: 28, as: UInt32.self)
-            if !cdb.isEmpty {
-                cdb.withUnsafeBytes { cdbRaw in
-                    if let src = cdbRaw.baseAddress {
-                        buf.baseAddress!.advanced(by: 32).copyMemory(from: src, byteCount: cdb.count)
-                    }
-                }
-            }
+            base.storeBytes(of: finalBit | (read ? 0x40 : 0) | (write ? 0x20 : 0) | attribute.rawValue, toByteOffset: 1, as: UInt8.self)
+            base.storeBytes(of: UInt8((immediateLength >> 16) & 0xFF), toByteOffset: 5, as: UInt8.self)
+            base.storeBytes(of: UInt8((immediateLength >> 8) & 0xFF), toByteOffset: 6, as: UInt8.self)
+            base.storeBytes(of: UInt8(immediateLength & 0xFF), toByteOffset: 7, as: UInt8.self)
+            Self.writeBE64(lun, to: base, at: 8)
+            Self.writeBE32(initiatorTaskTag, to: base, at: 16)
+            Self.writeBE32(expectedDataTransferLength, to: base, at: 20)
+            Self.writeBE32(cmdSN, to: base, at: 24)
+            Self.writeBE32(expStatSN, to: base, at: 28)
+            writeCDB(base.advanced(by: 32))
 
-            let rawBHS = UnsafeRawBufferPointer(buf)
+            var written = 0
             if let writeData, immediateLength > 0 {
                 writeData.withUnsafeBytes { dataRaw in
                     let seg = UnsafeRawBufferPointer(start: dataRaw.baseAddress, count: immediateLength)
-                    appendFramedBHS(rawBHS, dataSegment: seg, to: &out)
+                    written = finishFramedBHS(at: base, dataSegment: seg, computeHeaderDigest: computeHeaderDigest)
                 }
             } else {
-                appendFramedBHS(rawBHS, dataSegment: UnsafeRawBufferPointer(start: nil, count: 0), to: &out)
+                written = finishFramedBHS(
+                    at: base,
+                    dataSegment: UnsafeRawBufferPointer(start: nil, count: 0),
+                    computeHeaderDigest: computeHeaderDigest
+                )
+            }
+
+            if let writeData, hasUnsolicitedTail {
+                _ = writeDataOutSequence(
+                    into: base.advanced(by: written),
+                    itt: initiatorTaskTag,
+                    lun: lun,
+                    ttt: 0xFFFF_FFFF,
+                    expStatSN: expStatSN,
+                    data: writeData,
+                    range: immediateLength ..< unsolicitedEnd,
+                    bufferOffsetBase: UInt32(immediateLength),
+                    maxSegmentLength: chunkSize,
+                    startingDataSN: 0,
+                    markFinalPDU: true,
+                    computeHeaderDigest: computeHeaderDigest
+                )
             }
         }
-
-        if let writeData, hasUnsolicitedTail {
-            appendDataOutSequence(
-                to: &out,
-                itt: initiatorTaskTag,
-                lun: lun,
-                ttt: 0xFFFF_FFFF,
-                expStatSN: expStatSN,
-                data: writeData,
-                range: immediateLength ..< unsolicitedEnd,
-                bufferOffsetBase: UInt32(immediateLength),
-                maxSegmentLength: chunkSize
-            )
-        }
-        return out
     }
 
     /// Serializes a `Data-Out` sequence (or sub-batch of an R2T burst) directly
-    /// from `data[range]` into one contiguous wire `Data`, eliminating per-chunk
-    /// `Data` slice copies and `BHSBuilder` allocations.
+    /// from `data[range]` into one contiguous `malloc`-backed wire `Data` with
+    /// fused copy+CRC32C, eliminating per-chunk `Data` slice copies and
+    /// `BHSBuilder` allocations.
     package func serializeDataOutSequence(
         itt: UInt32,
         lun: UInt64,
@@ -271,26 +520,29 @@ public struct PDUSerializer: Sendable {
             totalWire += wireLength(dataLength: end - off)
             off = end
         }
-        var out = Data(capacity: totalWire)
-        let pduCount = appendDataOutSequence(
-            to: &out,
-            itt: itt,
-            lun: lun,
-            ttt: ttt,
-            expStatSN: expStatSN,
-            data: data,
-            range: range,
-            bufferOffsetBase: bufferOffsetBase,
-            maxSegmentLength: chunkSize,
-            startingDataSN: startingDataSN,
-            markFinalPDU: markFinalPDU
-        )
+        var pduCount: UInt32 = 0
+        let out = Self.allocateWireBuffer(byteCount: totalWire) { base in
+            pduCount = writeDataOutSequence(
+                into: base,
+                itt: itt,
+                lun: lun,
+                ttt: ttt,
+                expStatSN: expStatSN,
+                data: data,
+                range: range,
+                bufferOffsetBase: bufferOffsetBase,
+                maxSegmentLength: chunkSize,
+                startingDataSN: startingDataSN,
+                markFinalPDU: markFinalPDU,
+                computeHeaderDigest: true
+            )
+        }
         return (out, pduCount)
     }
 
     @discardableResult
-    private func appendDataOutSequence(
-        to out: inout Data,
+    private func writeDataOutSequence(
+        into dst: UnsafeMutableRawPointer,
         itt: UInt32,
         lun: UInt64,
         ttt: UInt32,
@@ -300,43 +552,43 @@ public struct PDUSerializer: Sendable {
         bufferOffsetBase: UInt32,
         maxSegmentLength: Int,
         startingDataSN: UInt32 = 0,
-        markFinalPDU: Bool = true
+        markFinalPDU: Bool = true,
+        computeHeaderDigest: Bool = true
     ) -> UInt32 {
         let length = range.count
         guard length > 0 else { return 0 }
         var emitted: UInt32 = 0
         data.withUnsafeBytes { dataRaw in
             guard let dataBase = dataRaw.baseAddress else { return }
-            var bhsStorage: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0, 0)
-            withUnsafeMutableBytes(of: &bhsStorage) { buf in
-                buf[0] = Opcode.scsiDataOut.rawValue
-                buf.storeBytes(of: lun.bigEndian, toByteOffset: 8, as: UInt64.self)
-                buf.storeBytes(of: itt.bigEndian, toByteOffset: 16, as: UInt32.self)
-                buf.storeBytes(of: ttt.bigEndian, toByteOffset: 20, as: UInt32.self)
-                buf.storeBytes(of: expStatSN.bigEndian, toByteOffset: 28, as: UInt32.self)
-                let rawBHS = UnsafeRawBufferPointer(buf)
+            var cursor = dst
+            var dataSN = startingDataSN
+            var offset = 0
+            while offset < length {
+                let end = min(offset + maxSegmentLength, length)
+                let segLen = end - offset
+                let isFinal = markFinalPDU && (end == length)
+                memset(cursor, 0, 48)
+                cursor.storeBytes(of: Opcode.scsiDataOut.rawValue, toByteOffset: 0, as: UInt8.self)
+                cursor.storeBytes(of: isFinal ? 0x80 : 0x00, toByteOffset: 1, as: UInt8.self)
+                cursor.storeBytes(of: UInt8((segLen >> 16) & 0xFF), toByteOffset: 5, as: UInt8.self)
+                cursor.storeBytes(of: UInt8((segLen >> 8) & 0xFF), toByteOffset: 6, as: UInt8.self)
+                cursor.storeBytes(of: UInt8(segLen & 0xFF), toByteOffset: 7, as: UInt8.self)
+                Self.writeBE64(lun, to: cursor, at: 8)
+                Self.writeBE32(itt, to: cursor, at: 16)
+                Self.writeBE32(ttt, to: cursor, at: 20)
+                Self.writeBE32(expStatSN, to: cursor, at: 28)
+                Self.writeBE32(dataSN, to: cursor, at: 36)
+                Self.writeBE32(bufferOffsetBase &+ UInt32(offset), to: cursor, at: 40)
 
-                var dataSN = startingDataSN
-                var offset = 0
-                while offset < length {
-                    let end = min(offset + maxSegmentLength, length)
-                    let segLen = end - offset
-                    let isFinal = markFinalPDU && (end == length)
-                    buf[1] = isFinal ? 0x80 : 0x00
-                    buf[5] = UInt8((segLen >> 16) & 0xFF)
-                    buf[6] = UInt8((segLen >> 8) & 0xFF)
-                    buf[7] = UInt8(segLen & 0xFF)
-                    buf.storeBytes(of: dataSN.bigEndian, toByteOffset: 36, as: UInt32.self)
-                    buf.storeBytes(of: (bufferOffsetBase &+ UInt32(offset)).bigEndian, toByteOffset: 40, as: UInt32.self)
-                    let seg = UnsafeRawBufferPointer(
-                        start: dataBase.advanced(by: range.lowerBound + offset),
-                        count: segLen
-                    )
-                    appendFramedBHS(rawBHS, dataSegment: seg, to: &out)
-                    dataSN &+= 1
-                    emitted &+= 1
-                    offset = end
-                }
+                let seg = UnsafeRawBufferPointer(
+                    start: dataBase.advanced(by: range.lowerBound + offset),
+                    count: segLen
+                )
+                let written = finishFramedBHS(at: cursor, dataSegment: seg, computeHeaderDigest: computeHeaderDigest)
+                cursor = cursor.advanced(by: written)
+                dataSN &+= 1
+                emitted &+= 1
+                offset = end
             }
         }
         return emitted
@@ -417,6 +669,29 @@ public struct PDUDeframer: Sendable {
     /// - When `buffered > 0`, `chunk` is appended to `self.buffer` and complete
     ///   PDUs are likewise yielded as `BorrowedPDU` views with bounded buffer reuse.
     package mutating func drain(_ chunk: Data, _ body: (BorrowedPDU) throws -> Void) throws {
+        try drainWithPreCopy(chunk, fuseSingleDataIn: false) { pdu, _ in
+            try body(pdu)
+        }
+    }
+
+    /// Connection-specialized zero-copy drain that additionally fuses DataDigest
+    /// verification with payload copy into a single memory pass for single-PDU
+    /// phase-collapsed `Data-In` responses (S=1, bufferOffset=0, dataLen >= 1024).
+    /// On a digest mismatch, frees the pre-copied buffer and throws
+    /// `PDUError.dataDigestMismatch` without invoking `body`.
+    package mutating func drainForConnection(
+        _ chunk: Data,
+        _ body: (BorrowedPDU, Data?) throws -> Void
+    ) throws {
+        try drainWithPreCopy(chunk, fuseSingleDataIn: true, body)
+    }
+
+    @inline(__always)
+    private mutating func drainWithPreCopy(
+        _ chunk: Data,
+        fuseSingleDataIn: Bool,
+        _ body: (BorrowedPDU, Data?) throws -> Void
+    ) throws {
         guard !chunk.isEmpty else { return }
 
         if buffered == 0 {
@@ -424,7 +699,13 @@ public struct PDUDeframer: Sendable {
             var pos = 0
             try chunk.withUnsafeBytes { ptr in
                 guard let base = ptr.baseAddress else { return }
-                pos = try parseAllComplete(base: base, count: chunkCount, start: 0, body)
+                pos = try parseAllComplete(
+                    base: base,
+                    count: chunkCount,
+                    start: 0,
+                    fuseSingleDataIn: fuseSingleDataIn,
+                    body
+                )
             }
             if pos < chunkCount {
                 // Only retain the incomplete trailing fragment.
@@ -448,7 +729,13 @@ public struct PDUDeframer: Sendable {
         }
         try buffer.withUnsafeBytes { ptr in
             guard let base = ptr.baseAddress else { return }
-            pos = try parseAllComplete(base: base, count: bufCount, start: pos, body)
+            pos = try parseAllComplete(
+                base: base,
+                count: bufCount,
+                start: pos,
+                fuseSingleDataIn: fuseSingleDataIn,
+                body
+            )
         }
     }
 
@@ -457,7 +744,8 @@ public struct PDUDeframer: Sendable {
         base: UnsafeRawPointer,
         count: Int,
         start: Int,
-        _ body: (BorrowedPDU) throws -> Void
+        fuseSingleDataIn: Bool,
+        _ body: (BorrowedPDU, Data?) throws -> Void
     ) throws -> Int {
         var pos = start
         let checkHeaderDigest = digests.headerDigest
@@ -491,10 +779,37 @@ public struct PDUDeframer: Sendable {
                 guard expected == onWire else { throw PDUError.headerDigestMismatch }
             }
             let dataOff = headerLen + headerDigestLen
+            var preCopied: Data? = nil
             if dataDigestLen > 0 {
-                let expected = CRC32C.checksum(UnsafeRawBufferPointer(start: pduBase.advanced(by: dataOff), count: paddedData))
+                let dataSrc = pduBase.advanced(by: dataOff)
                 let onWire = UInt32(littleEndian: pduBase.loadUnaligned(fromByteOffset: dataOff + paddedData, as: UInt32.self))
-                guard expected == onWire else { throw PDUError.dataDigestMismatch }
+                // Fuse DataDigest verification + payload copy into a single memory
+                // pass for phase-collapsed single-PDU Data-In reads (opcode 0x25,
+                // F=1 & S=1, BufferOffset == 0, payload >= 1 KiB).
+                let isFusableDataIn = fuseSingleDataIn
+                    && dataLen >= 1024
+                    && (pduBase.load(fromByteOffset: 0, as: UInt8.self) & 0x3F) == Opcode.scsiDataIn.rawValue
+                    && (pduBase.load(fromByteOffset: 1, as: UInt8.self) & 0x81) == 0x81
+                    && pduBase.loadUnaligned(fromByteOffset: 40, as: UInt32.self) == 0
+                if isFusableDataIn, let dst = malloc(dataLen) {
+                    var running = CRC32C.copyAndUpdate(CRC32C.initial, dst: dst, src: dataSrc, count: dataLen)
+                    let padLen = paddedData - dataLen
+                    if padLen > 0 {
+                        running = CRC32C.update(
+                            running,
+                            UnsafeRawBufferPointer(start: dataSrc.advanced(by: dataLen), count: padLen)
+                        )
+                    }
+                    let expected = CRC32C.finalize(running)
+                    guard expected == onWire else {
+                        free(dst)
+                        throw PDUError.dataDigestMismatch
+                    }
+                    preCopied = Data(bytesNoCopy: dst, count: dataLen, deallocator: .free)
+                } else {
+                    let expected = CRC32C.checksum(UnsafeRawBufferPointer(start: dataSrc, count: paddedData))
+                    guard expected == onWire else { throw PDUError.dataDigestMismatch }
+                }
             }
 
             let borrowed = BorrowedPDU(
@@ -507,7 +822,7 @@ public struct PDUDeframer: Sendable {
                     : UnsafeRawBufferPointer(start: nil, count: 0)
             )
             pos += total
-            try body(borrowed)
+            try body(borrowed, preCopied)
         }
         return pos
     }

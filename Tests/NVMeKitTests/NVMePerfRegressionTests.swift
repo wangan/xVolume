@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Network)
+import Network
+#endif
 import os
 import Testing
 @testable import NVMeKit
@@ -801,4 +804,480 @@ struct NVMePerfRegressionTests {
         #expect(iops > 1000.0, "Expected >1000 IOPS on pipelined NVMeQueue, got \(iops)")
         await queue.close()
     }
+
+    // MARK: - Round 2 Regressions & Loopback DirectPipeline Benchmark
+
+    @Test("Round 2: zero-CoW serializeCapsuleCmd, serializeBlockIOCapsule, and serializeH2CDataBatch parity")
+    func round2SerializerBlockIOAndH2CBatchParity() {
+        let digestCombos: [NVMeTCPDigests] = [
+            NVMeTCPDigests(header: false, data: false),
+            NVMeTCPDigests(header: true, data: false),
+            NVMeTCPDigests(header: false, data: true),
+            NVMeTCPDigests(header: true, data: true),
+        ]
+        let payload = Self.pattern(20480, seed: 0x47)
+        let slice = payload[1024 ..< 17408] // 16 KiB slice at startIndex 1024
+
+        for digests in digestCombos {
+            let s = NVMeTCPSerializer(digests: digests)
+
+            // 1. Zero-CoW commandIDOverride + sglOverride parity (caller's SQE untouched)
+            let baseSQE = NVMeCommands.write(
+                commandID: 0, nsid: 3, slba: 0x1020_3040, blocks: 8, blockSize: 512, fua: true, inCapsule: false
+            )
+            var mutated = baseSQE
+            mutated.commandID = 0x2233
+            mutated.sgl = .inCapsule(length: 4096)
+            let refMut = s.serializeCapsuleCmd(sqe: mutated.bytes, inCapsuleData: payload.prefix(4096))
+            let fastZeroCoW = s.serializeCapsuleCmd(
+                sqe: baseSQE.bytes,
+                commandIDOverride: 0x2233,
+                sglOverride: .inCapsule(length: 4096),
+                inCapsuleData: payload.prefix(4096)
+            )
+            #expect(fastZeroCoW == refMut)
+            #expect(baseSQE.commandID == 0 && !baseSQE.sgl.isInCapsule)
+
+            // 2. serializeBlockIOCapsule parity for Read, Write (in-capsule & R2T), 65536-block boundary, and Flush
+            for fua in [false, true] {
+                let refRead = s.serializeCapsuleCmd(
+                    sqe: NVMeCommands.read(commandID: 99, nsid: 2, slba: 123456, blocks: 65536, blockSize: 512, fua: fua).bytes,
+                    inCapsuleData: nil
+                )
+                let fastRead = s.serializeBlockIOCapsule(
+                    opcode: NVMeOpcode.NVM.read,
+                    commandID: 99,
+                    nsid: 2,
+                    slba: 123456,
+                    blocks: 65536,
+                    fua: fua,
+                    transferLength: 65536 * 512,
+                    inCapsuleData: nil
+                )
+                #expect(fastRead == refRead)
+
+                let refWriteInCap = s.serializeCapsuleCmd(
+                    sqe: NVMeCommands.write(commandID: 100, nsid: 2, slba: 4096, blocks: 8, blockSize: 512, fua: fua, inCapsule: true).bytes,
+                    inCapsuleData: payload.prefix(4096)
+                )
+                let fastWriteInCap = s.serializeBlockIOCapsule(
+                    opcode: NVMeOpcode.NVM.write,
+                    commandID: 100,
+                    nsid: 2,
+                    slba: 4096,
+                    blocks: 8,
+                    fua: fua,
+                    transferLength: 4096,
+                    inCapsuleData: payload.prefix(4096)
+                )
+                #expect(fastWriteInCap == refWriteInCap)
+
+                let refWriteR2T = s.serializeCapsuleCmd(
+                    sqe: NVMeCommands.write(commandID: 101, nsid: 2, slba: 8192, blocks: 32, blockSize: 512, fua: fua, inCapsule: false).bytes,
+                    inCapsuleData: nil
+                )
+                let fastWriteR2T = s.serializeBlockIOCapsule(
+                    opcode: NVMeOpcode.NVM.write,
+                    commandID: 101,
+                    nsid: 2,
+                    slba: 8192,
+                    blocks: 32,
+                    fua: fua,
+                    transferLength: 16384,
+                    inCapsuleData: nil
+                )
+                #expect(fastWriteR2T == refWriteR2T)
+            }
+
+            let refFlush = s.serializeCapsuleCmd(sqe: NVMeCommands.flush(commandID: 7, nsid: 1).bytes, inCapsuleData: nil)
+            let fastFlush = s.serializeBlockIOCapsule(
+                opcode: NVMeOpcode.NVM.flush,
+                commandID: 7,
+                nsid: 1,
+                slba: 0,
+                blocks: 0,
+                fua: false,
+                transferLength: 0,
+                inCapsuleData: nil
+            )
+            #expect(fastFlush == refFlush)
+
+            // 3. serializeH2CDataBatch matches individually concatenated H2CData PDUs (incl. non-zero startIndex & odd tail)
+            for markLast in [false, true] {
+                let oddRange = 0 ..< 13_003
+                let maxH2C = 4096
+                var expected = Data()
+                var off = 0
+                while off < oddRange.count {
+                    let end = min(off + maxH2C, oddRange.count)
+                    expected.append(s.serializeH2CData(
+                        cccid: 0x3456,
+                        ttag: 0x0009,
+                        dataOffset: UInt32(4096 + off),
+                        data: slice,
+                        byteRange: off ..< end,
+                        last: markLast && (end == oddRange.count)
+                    ))
+                    off = end
+                }
+                let batched = s.serializeH2CDataBatch(
+                    cccid: 0x3456,
+                    ttag: 0x0009,
+                    dataOffsetBase: 4096,
+                    data: slice,
+                    byteRange: oddRange,
+                    maxH2CData: maxH2C,
+                    markLastPDU: markLast
+                )
+                #expect(batched == expected)
+            }
+        }
+    }
+
+    @Test("Round 2: NVMeTCPDeframer.drain zero-copy fused DDGST and lazy lastHeader on framing/body errors")
+    func round2DeframerDrainFusedDDGSTAndLazyLastHeader() throws {
+        let digests = NVMeTCPDigests(header: true, data: true)
+        let s = NVMeTCPSerializer(digests: digests)
+        let payload8K = Self.pattern(8192, seed: 0x91)
+        let cqe = CQE(dw0: 1, dw1: 2, sqHead: 3, sqID: 1, commandID: 44, status: .success)
+        let r2t = NVMeR2TPDU(cccid: 45, ttag: 7, offset: 0, length: 8192)
+        let c2hWire = s.serialize(C2HDataPDU(cccid: 46, dataOffset: 0, data: payload8K, last: true, success: true).encode())
+
+        var stream = Data()
+        stream.append(s.serialize(CapsuleRespPDU(cqe: cqe.encoded).encode()))
+        stream.append(c2hWire)
+        stream.append(s.serialize(r2t.encode()))
+
+        for step in [stream.count, 1009, 257, 13] {
+            var deframer = NVMeTCPDeframer(digests: digests, maxPDUBytes: 65536)
+            var gotCQE: CQE? = nil
+            var gotC2H: Data? = nil
+            var sawPreCopied = false
+            var gotR2T: NVMeR2TPDU? = nil
+
+            var pos = 0
+            while pos < stream.count {
+                let end = min(pos + step, stream.count)
+                let chunk = Data(stream[pos ..< end])
+                try deframer.drain(chunk) { pkt in
+                    switch pkt {
+                    case .capsuleResp(let c): gotCQE = c
+                    case .c2hData(_, _, let borrowed, let preCopied, true, true, false):
+                        if let preCopied {
+                            sawPreCopied = true
+                            gotC2H = preCopied
+                        } else {
+                            gotC2H = Data(borrowed)
+                        }
+                    case .r2t(let r): gotR2T = r
+                    default: Issue.record("unexpected packet in drain test")
+                    }
+                }
+                pos = end
+            }
+            #expect(deframer.buffered == 0)
+            #expect(gotCQE == cqe)
+            #expect(gotC2H == payload8K && sawPreCopied)
+            #expect(gotR2T == r2t)
+        }
+
+        // Corrupted DDGST on fused single-PDU C2HData sets dataDigestFailed=true without throwing
+        var badDataWire = c2hWire
+        badDataWire[40] ^= 0xFF
+        var badDataDeframer = NVMeTCPDeframer(digests: digests, maxPDUBytes: 65536)
+        var flaggedBad = false
+        try badDataDeframer.drain(badDataWire) { pkt in
+            if case .c2hData(_, _, _, _, true, true, let failed) = pkt {
+                flaggedBad = failed
+            }
+        }
+        #expect(flaggedBad)
+
+        // Body-thrown error lazily populates lastHeader for H2CTermReq diagnostics
+        struct SyntheticHandlerError: Error {}
+        var bodyErrDeframer = NVMeTCPDeframer(digests: digests, maxPDUBytes: 65536)
+        let respWire = s.serialize(CapsuleRespPDU(cqe: cqe.encoded).encode())
+        #expect(throws: SyntheticHandlerError.self) {
+            try bodyErrDeframer.drain(respWire) { _ in
+                throw SyntheticHandlerError()
+            }
+        }
+        #expect(bodyErrDeframer.lastHeader == respWire.prefix(24))
+    }
+
+    @Test("Round 2: Inline NVMeQueue deadline timer times out hung commands and parked slot waiters cleanly")
+    func round2InlineDeadlineTimerOnNVMeQueue() async throws {
+        let (client, serverEnd) = LocalPipeEndpoint.pair()
+        let server = MiniNVMeQueueServer(transport: serverEnd, holdIOCommands: true)
+        let serverTask = Task { await server.run() }
+        defer { serverTask.cancel() }
+
+        let queue = NVMeQueue(transport: client, queueID: 1, entries: 2, requestDigests: false, maxPDUBytes: 1 << 20)
+        _ = try await queue.connect(
+            host: NVMeHostIdentity(uuid: UUID()),
+            subsystemNQN: "nqn.2026-12.test:inline-deadline",
+            controllerID: 1,
+            keepAliveMS: 0
+        )
+
+        // Hold the sole slot with cmd1, then let waiter2 time out on slot wait.
+        let cmd1 = Task {
+            try await queue.submitBlockIO(
+                opcode: NVMeOpcode.NVM.read, nsid: 1, slba: 0, blocks: 1, fua: false,
+                expectedRead: 4096, timeout: .seconds(5)
+            )
+        }
+        while await server.heldCIDs.count < 1 {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+
+        await #expect(throws: DeadlineError.self) {
+            _ = try await queue.submitBlockIO(
+                opcode: NVMeOpcode.NVM.read, nsid: 1, slba: 0, blocks: 1, fua: false,
+                expectedRead: 4096, timeout: .milliseconds(40)
+            )
+        }
+        _ = await cmd1.result
+        _ = await queue.waitClosed()
+
+        // Active in-flight command timeout via submit(_:timeout:)
+        let (client2, serverEnd2) = LocalPipeEndpoint.pair()
+        let server2 = MiniNVMeQueueServer(transport: serverEnd2, holdIOCommands: true)
+        let serverTask2 = Task { await server2.run() }
+        defer { serverTask2.cancel() }
+
+        let queue2 = NVMeQueue(transport: client2, queueID: 1, entries: 8, requestDigests: false, maxPDUBytes: 1 << 20)
+        _ = try await queue2.connect(
+            host: NVMeHostIdentity(uuid: UUID()),
+            subsystemNQN: "nqn.2026-12.test:inline-deadline-2",
+            controllerID: 1,
+            keepAliveMS: 0
+        )
+        let readSQE = NVMeCommands.read(commandID: 0, nsid: 1, slba: 0, blocks: 1, blockSize: 4096)
+        await #expect(throws: DeadlineError.self) {
+            _ = try await queue2.submit(readSQE, expectedRead: 4096, timeout: .milliseconds(40))
+        }
+        _ = await queue2.waitClosed()
+
+        // Staggered deadlines: shorter-deadline cmd1 completes before firing;
+        // timer MUST re-arm for longer-deadline hung cmd2 and time it out cleanly.
+        let (client3, serverEnd3) = LocalPipeEndpoint.pair()
+        let server3 = MiniNVMeQueueServer(transport: serverEnd3, holdIOCommands: true)
+        let serverTask3 = Task { await server3.run() }
+        defer { serverTask3.cancel() }
+
+        let queue3 = NVMeQueue(transport: client3, queueID: 1, entries: 8, requestDigests: false, maxPDUBytes: 1 << 20)
+        _ = try await queue3.connect(
+            host: NVMeHostIdentity(uuid: UUID()),
+            subsystemNQN: "nqn.2026-12.test:inline-deadline-3",
+            controllerID: 1,
+            keepAliveMS: 0
+        )
+        let fastCmd = Task {
+            try await queue3.submit(readSQE, expectedRead: 4096, timeout: .milliseconds(30))
+        }
+        while await server3.heldCIDs.count < 1 {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        let hungCmd = Task {
+            try await queue3.submit(readSQE, expectedRead: 4096, timeout: .milliseconds(90))
+        }
+        while await server3.heldCIDs.count < 2 {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        // Release ONLY fastCmd; timer fires at ~30ms and must re-arm for hungCmd at ~90ms.
+        try await server3.releaseNextHeld()
+        let fastRes = try await fastCmd.value
+        #expect(fastRes.cqe.status.isSuccess)
+
+        await #expect(throws: DeadlineError.self) {
+            _ = try await hungCmd.value
+        }
+        _ = await queue3.waitClosed()
+    }
+
+    #if canImport(Network)
+    private final class NVMeLoopbackServerConnection: ConnectionTransport, @unchecked Sendable {
+        let conn: NWConnection
+        let queue = DispatchQueue(label: "io.wangan.xvolume.test.nvme-loopback-server")
+
+        init(_ conn: NWConnection) { self.conn = conn }
+
+        func start() async throws {
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, any Error>) in
+                conn.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        if resumed.withLock({ let p = $0; $0 = true; return !p }) { c.resume() }
+                    case .failed(let err):
+                        if resumed.withLock({ let p = $0; $0 = true; return !p }) {
+                            c.resume(throwing: TransportError.connectFailed("\(err)"))
+                        }
+                    case .cancelled:
+                        if resumed.withLock({ let p = $0; $0 = true; return !p }) {
+                            c.resume(throwing: TransportError.closed)
+                        }
+                    default: break
+                    }
+                }
+                conn.start(queue: queue)
+            }
+        }
+
+        func send(_ data: Data) async throws {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, any Error>) in
+                conn.send(content: data, completion: .contentProcessed { err in
+                    if let err { c.resume(throwing: TransportError.connectFailed("\(err)")) }
+                    else { c.resume() }
+                })
+            }
+        }
+
+        func receive() async throws -> Data? {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Data?, any Error>) in
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 512 * 1024) { data, _, isComplete, err in
+                    if let err { c.resume(throwing: TransportError.connectFailed("\(err)")) }
+                    else if let data, !data.isEmpty { c.resume(returning: data) }
+                    else if isComplete { c.resume(returning: nil) }
+                    else { c.resume(returning: Data()) }
+                }
+            }
+        }
+
+        func close() async { conn.cancel() }
+    }
+
+    @Test("Round 2: Real loopback TCP DirectAsyncSendTransport NVMeQueue QD=32 4K + coalesced R2T 64K CRC32C benchmark")
+    func round2LoopbackTCPDirectPipelineNVMeBenchmark() async throws {
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        let listener = try NWListener(using: params, on: .any)
+        let queue = DispatchQueue(label: "io.wangan.xvolume.test.nvme-r2-listener")
+        let acceptState = OSAllocatedUnfairLock<(conn: NWConnection?, waiter: CheckedContinuation<NWConnection, any Error>?)>(
+            initialState: (nil, nil)
+        )
+        listener.newConnectionHandler = { newConn in
+            let waiter = acceptState.withLock { s -> CheckedContinuation<NWConnection, any Error>? in
+                if let w = s.waiter { s.waiter = nil; return w }
+                s.conn = newConn
+                return nil
+            }
+            waiter?.resume(returning: newConn)
+        }
+        let readyLock = OSAllocatedUnfairLock(initialState: false)
+        let port: UInt16 = try await withCheckedThrowingContinuation { (c: CheckedContinuation<UInt16, any Error>) in
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if readyLock.withLock({ let p = $0; $0 = true; return !p }) {
+                        c.resume(returning: listener.port?.rawValue ?? 0)
+                    }
+                case .failed(let err):
+                    if readyLock.withLock({ let p = $0; $0 = true; return !p }) {
+                        c.resume(throwing: TransportError.connectFailed("\(err)"))
+                    }
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+        }
+        defer { listener.cancel() }
+
+        let digests = NVMeTCPDigests(header: true, data: true)
+        let serverTask = Task {
+            let rawConn: NWConnection = try await withCheckedThrowingContinuation { c in
+                let existing = acceptState.withLock { s -> NWConnection? in
+                    if let conn = s.conn { s.conn = nil; return conn }
+                    s.waiter = c
+                    return nil
+                }
+                if let existing { c.resume(returning: existing) }
+            }
+            let serverTx = NVMeLoopbackServerConnection(rawConn)
+            try await serverTx.start()
+            defer { Task { await serverTx.close() } }
+            let server = MiniNVMeQueueServer(transport: serverTx, digests: digests, holdIOCommands: false)
+            await server.run()
+        }
+        defer { serverTask.cancel() }
+
+        let clientTx = try await NetworkTransport.connect(host: "127.0.0.1", port: port, timeout: .seconds(5))
+        let nvmeQueue = NVMeQueue(
+            transport: clientTx,
+            queueID: 1,
+            entries: 128,
+            requestDigests: true,
+            maxPDUBytes: 1 << 20,
+            inCapsuleLimit: 0 // force R2T solicited writes (16x4KiB H2CData batch per 64KiB write)
+        )
+        _ = try await nvmeQueue.connect(
+            host: NVMeHostIdentity(uuid: UUID()),
+            subsystemNQN: "nqn.2026-12.test:r2-tcp-bench",
+            controllerID: 1,
+            keepAliveMS: 0
+        )
+
+        let payload64K = Self.pattern(65536, seed: 0x3B)
+        // Seed disk with known pattern via solicited R2T write and verify readback.
+        _ = try await nvmeQueue.submitBlockIO(
+            opcode: NVMeOpcode.NVM.write, nsid: 1, slba: 0, blocks: 16, fua: false,
+            data: payload64K, timeout: .seconds(5)
+        )
+        let verify = try await nvmeQueue.submitBlockIO(
+            opcode: NVMeOpcode.NVM.read, nsid: 1, slba: 0, blocks: 16, fua: false,
+            expectedRead: 65536, timeout: .seconds(5)
+        )
+        #expect(verify.cqe.status.isSuccess && verify.data == payload64K)
+
+        let clock = ContinuousClock()
+        let readOps = 1024
+        let qd = 32
+        let perWorker = readOps / qd
+        let tRead = clock.now
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0 ..< qd {
+                group.addTask {
+                    for _ in 0 ..< perWorker {
+                        let comp = try await nvmeQueue.submitBlockIO(
+                            opcode: NVMeOpcode.NVM.read, nsid: 1, slba: 0, blocks: 1, fua: false,
+                            expectedRead: 4096, timeout: .seconds(5)
+                        )
+                        #expect(comp.cqe.status.isSuccess && comp.data.count == 4096)
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+        let readDur = tRead.duration(to: clock.now)
+
+        let writeOps = 64
+        let tWrite = clock.now
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0 ..< 8 {
+                group.addTask {
+                    for _ in 0 ..< (writeOps / 8) {
+                        let comp = try await nvmeQueue.submitBlockIO(
+                            opcode: NVMeOpcode.NVM.write, nsid: 1, slba: 0, blocks: 16, fua: false,
+                            data: payload64K, timeout: .seconds(5)
+                        )
+                        #expect(comp.cqe.status.isSuccess)
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+        let writeDur = tWrite.duration(to: clock.now)
+
+        let readSec = Double(readDur.components.seconds) + Double(readDur.components.attoseconds) * 1e-18
+        let writeSec = Double(writeDur.components.seconds) + Double(writeDur.components.attoseconds) * 1e-18
+        let iops = Double(readOps) / max(readSec, 1e-6)
+        let writeMBps = (Double(writeOps * payload64K.count) / (1024.0 * 1024.0)) / max(writeSec, 1e-6)
+        print(String(format: "[NVMePerfBench] Loopback TCP DirectPipeline (CRC32C): QD=32 4K=%.0f IOPS (%.1fms), 64K R2T write=%.1f MiB/s (%.1fms)",
+                     iops, readSec * 1000, writeMBps, writeSec * 1000))
+        #expect(iops > 1000.0 && writeMBps > 50.0)
+
+        await nvmeQueue.close()
+    }
+    #endif
 }

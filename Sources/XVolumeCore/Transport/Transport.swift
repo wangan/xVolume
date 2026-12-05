@@ -20,6 +20,30 @@ public protocol BatchSendTransport: ConnectionTransport {
     func sendBatch(_ frames: [Data]) async throws
 }
 
+/// Package-internal fast path for transports backed by a non-blocking,
+/// FIFO-ordered asynchronous socket queue (such as `NetworkTransport` over
+/// `NWConnection`). Allows outbound send pipelines to submit up to
+/// `maxPipelinedSends` in-flight batches directly without a per-send Swift
+/// `Task` hop or continuation allocation while preserving strict FIFO byte
+/// order and cancel-safe close teardown.
+package protocol DirectAsyncSendTransport: BatchSendTransport {
+    /// Maximum number of concurrent in-flight send submissions to pipeline
+    /// before coalescing subsequent queued frames.
+    var maxPipelinedSends: Int { get }
+
+    /// Non-blocking FIFO submission of a single frame. `completion` is invoked
+    /// exactly once with `nil` on success or an error on failure/cancel.
+    func enqueueDirectSend(_ data: Data, completion: @escaping @Sendable ((any Error)?) -> Void)
+
+    /// Non-blocking FIFO submission of multiple contiguous frames in exact
+    /// array order. `completion` is invoked exactly once.
+    func enqueueDirectSendBatch(
+        _ frames: [Data],
+        totalBytes: Int,
+        completion: @escaping @Sendable ((any Error)?) -> Void
+    )
+}
+
 public enum TransportError: Error, Equatable, Sendable {
     case closed
     case connectFailed(String)

@@ -1470,4 +1470,453 @@ struct ISCSIPerfRegressionTests {
             Issue.record("Expected .connectionLost on transport send error, got \(err4)")
         }
     }
+
+    // MARK: - Round 2 Regressions & Loopback DirectPipeline Benchmarks
+
+    @Test("Round 2: Fused CRC32C.copyAndChecksum / copyAndUpdate parity across alignments and throughput")
+    func round2FusedCopyAndChecksumParityAndThroughput() {
+        let lengths = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 48, 63, 64, 65,
+            127, 128, 129, 255, 256, 257, 511, 512, 513,
+            1023, 1024, 1025, 4095, 4096, 4097, 8192, 16384, 16385,
+            65536, 262_144,
+        ]
+        var srcStorage = [UInt8](repeating: 0, count: 262_160)
+        for i in 0 ..< srcStorage.count {
+            srcStorage[i] = UInt8(truncatingIfNeeded: (i &* 131 &+ 29) ^ (i >> 6))
+        }
+        var dstStorage = [UInt8](repeating: 0xAA, count: 262_160)
+
+        srcStorage.withUnsafeBytes { srcRaw in
+            dstStorage.withUnsafeMutableBytes { dstRaw in
+                let srcBase = srcRaw.baseAddress!
+                let dstBase = dstRaw.baseAddress!
+                for len in lengths {
+                    for alignOff in [0, 1, 3, 7] where alignOff + len <= srcStorage.count {
+                        let s = srcBase.advanced(by: alignOff)
+                        let d = dstBase.advanced(by: alignOff)
+                        let expected = CRC32C.checksum(UnsafeRawBufferPointer(start: s, count: len))
+                        let fused = CRC32C.copyAndChecksum(dst: d, src: s, count: len)
+                        #expect(fused == expected, "Fused CRC mismatch at len=\(len) align=\(alignOff)")
+                        if len > 0 {
+                            #expect(memcmp(d, s, len) == 0, "Fused copy mismatch at len=\(len) align=\(alignOff)")
+                        }
+                    }
+                }
+                // Chained copyAndUpdate across split boundaries
+                let total = 19_003
+                let expected = CRC32C.checksum(UnsafeRawBufferPointer(start: srcBase, count: total))
+                for split in [0, 1, 127, 128, 255, 256, 4095, 4096, 16384, total] {
+                    var state = CRC32C.initial
+                    state = CRC32C.copyAndUpdate(state, dst: dstBase, src: srcBase, count: split)
+                    state = CRC32C.copyAndUpdate(
+                        state,
+                        dst: dstBase.advanced(by: split),
+                        src: srcBase.advanced(by: split),
+                        count: total - split
+                    )
+                    #expect(CRC32C.finalize(state) == expected, "Chained copyAndUpdate mismatch at split=\(split)")
+                    #expect(memcmp(dstBase, srcBase, total) == 0)
+                }
+            }
+        }
+
+        // Throughput micro-benchmark for fused copy+CRC32C on 256 KiB and 4 KiB
+        let src256 = Data((0 ..< 262_144).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ 11) })
+        var dst256 = Data(count: 262_144)
+        let clock = ContinuousClock()
+        var sink: UInt32 = 0
+        src256.withUnsafeBytes { sRaw in
+            dst256.withUnsafeMutableBytes { dRaw in
+                let s = sRaw.baseAddress!
+                let d = dRaw.baseAddress!
+                let t0 = clock.now
+                for _ in 0 ..< 512 { // 128 MiB
+                    sink ^= CRC32C.copyAndChecksum(dst: d, src: s, count: 262_144)
+                }
+                let d256 = t0.duration(to: clock.now)
+
+                let t1 = clock.now
+                for _ in 0 ..< 16_384 { // 64 MiB
+                    sink ^= CRC32C.copyAndChecksum(dst: d, src: s, count: 4096)
+                }
+                let d4 = t1.duration(to: clock.now)
+
+                let sec256 = Double(d256.components.seconds) + Double(d256.components.attoseconds) * 1e-18
+                let sec4 = Double(d4.components.seconds) + Double(d4.components.attoseconds) * 1e-18
+                let g256 = (128.0 / 1024.0) / max(sec256, 1e-9)
+                let g4 = (64.0 / 1024.0) / max(sec4, 1e-9)
+                print(String(format: "[perf] Fused copy+CRC32C: 256KiB=%.2f GiB/s (%.2fms/128MiB), 4KiB=%.2f GiB/s (%.2fms/64MiB)",
+                             g256, sec256 * 1000, g4, sec4 * 1000))
+                #expect(g256 > 1.0 && g4 > 1.0)
+            }
+        }
+        #expect(sink == 0)
+    }
+
+    @Test("Round 2: InlineCDB16, lock-split prepare+stamp serializer, and fused RX drainForConnection digest checks")
+    func round2InlineCDBLockSplitAndFusedRXDigest() throws {
+        let digestConfigs = [
+            DigestConfig(headerDigest: false, dataDigest: false),
+            DigestConfig(headerDigest: true, dataDigest: false),
+            DigestConfig(headerDigest: false, dataDigest: true),
+            DigestConfig(headerDigest: true, dataDigest: true),
+        ]
+
+        // 1. InlineCDB16 matches CDB builders byte-for-byte + lock-split prepare+stamp parity
+        let payload = Data((0 ..< 19_001).map { UInt8(truncatingIfNeeded: ($0 &* 13 &+ 7) ^ ($0 >> 4)) })
+        let mrdsl = 8192
+        for digests in digestConfigs {
+            let ser = PDUSerializer(digests: digests)
+            for fua in [false, true] {
+                let refRead = ser.serializeSCSICommand(
+                    read: true, write: false, attribute: .simple,
+                    lun: SCSITask.lunField(2), initiatorTaskTag: 0x1122_3344,
+                    expectedDataTransferLength: 4096, cmdSN: 77, expStatSN: 88,
+                    cdb: CDB.read16(lba: 0x0102_0304_0506_0708, blocks: 8, fua: fua)
+                )
+                let inlineRead = ser.serializeSCSICommand(
+                    read: true, write: false, attribute: .simple,
+                    lun: SCSITask.lunField(2), initiatorTaskTag: 0x1122_3344,
+                    expectedDataTransferLength: 4096, cmdSN: 77, expStatSN: 88,
+                    cdb16: InlineCDB16.read16(lba: 0x0102_0304_0506_0708, blocks: 8, fua: fua)
+                )
+                #expect(inlineRead == refRead)
+
+                let refWrite = ser.serializeSCSICommand(
+                    read: false, write: true, attribute: .simple,
+                    lun: SCSITask.lunField(1), initiatorTaskTag: 0x5566_7788,
+                    expectedDataTransferLength: UInt32(payload.count), cmdSN: 101, expStatSN: 202,
+                    cdb: CDB.write16(lba: 9001, blocks: 38, fua: fua),
+                    writeData: payload, immediateLength: mrdsl, unsolicitedEnd: payload.count, targetMRDSL: mrdsl
+                )
+                let inlineWrite = ser.serializeSCSICommand(
+                    read: false, write: true, attribute: .simple,
+                    lun: SCSITask.lunField(1), initiatorTaskTag: 0x5566_7788,
+                    expectedDataTransferLength: UInt32(payload.count), cmdSN: 101, expStatSN: 202,
+                    cdb16: InlineCDB16.write16(lba: 9001, blocks: 38, fua: fua),
+                    writeData: payload, immediateLength: mrdsl, unsolicitedEnd: payload.count, targetMRDSL: mrdsl
+                )
+                #expect(inlineWrite == refWrite)
+
+                // Two-phase lock-split prepare + stamp must match single-phase byte-for-byte
+                var prepared = ser.prepareSCSICommandWire(
+                    read: false, write: true, attribute: .simple,
+                    lun: SCSITask.lunField(1),
+                    expectedDataTransferLength: UInt32(payload.count),
+                    cdb16: InlineCDB16.write16(lba: 9001, blocks: 38, fua: fua),
+                    writeData: payload, immediateLength: mrdsl, unsolicitedEnd: payload.count, targetMRDSL: mrdsl
+                )
+                ser.stampPreparedSCSICommand(
+                    &prepared,
+                    initiatorTaskTag: 0x5566_7788,
+                    cmdSN: 101,
+                    expStatSN: 202,
+                    immediateLength: mrdsl,
+                    unsolicitedEnd: payload.count,
+                    targetMRDSL: mrdsl
+                )
+                #expect(prepared == refWrite)
+            }
+
+            let refSync = ser.serializeSCSICommand(
+                read: false, write: false, attribute: .simple,
+                lun: 0, initiatorTaskTag: 0x42, expectedDataTransferLength: 0, cmdSN: 5, expStatSN: 6,
+                cdb: CDB.synchronizeCache16()
+            )
+            let inlineSync = ser.serializeSCSICommand(
+                read: false, write: false, attribute: .simple,
+                lun: 0, initiatorTaskTag: 0x42, expectedDataTransferLength: 0, cmdSN: 5, expStatSN: 6,
+                cdb16: InlineCDB16.synchronizeCache16()
+            )
+            #expect(inlineSync == refSync)
+        }
+
+        // 2. Fused RX drainForConnection delivers preCopiedData and catches payload AND wire-padding corruption
+        let fullDigests = DigestConfig(headerDigest: true, dataDigest: true)
+        let ser = PDUSerializer(digests: fullDigests)
+        for segLen in [4096, 4097, 4099] {
+            var pdu = DataInPDU()
+            pdu.final = true
+            pdu.statusPresent = true
+            pdu.status = 0x00
+            pdu.initiatorTaskTag = 0x1234
+            pdu.statSN = 1
+            pdu.dataSN = 0
+            pdu.bufferOffset = 0
+            pdu.dataSegment = Data((0 ..< segLen).map { UInt8(truncatingIfNeeded: $0 &* 19 &+ 3) })
+            let wire = ser.serialize(pdu)
+
+            var deframer = PDUDeframer(digests: fullDigests, maxDataSegmentLength: 65536)
+            var gotPreCopied: Data? = nil
+            try deframer.drainForConnection(wire) { _, preCopied in
+                gotPreCopied = preCopied
+            }
+            #expect(gotPreCopied == pdu.dataSegment, "Expected fused preCopied payload for segLen=\(segLen)")
+
+            // Flip a payload byte -> must throw dataDigestMismatch
+            var badPayload = wire
+            badPayload[48 + 4 + 100] ^= 0xFF
+            var badDeframer1 = PDUDeframer(digests: fullDigests, maxDataSegmentLength: 65536)
+            #expect(throws: PDUError.dataDigestMismatch) {
+                try badDeframer1.drainForConnection(badPayload) { _, _ in }
+            }
+
+            // For non-4-byte-aligned segLen, flip a wire padding byte -> must throw dataDigestMismatch
+            if (segLen & 3) != 0 {
+                var badPad = wire
+                badPad[48 + 4 + segLen] ^= 0x01
+                var badDeframer2 = PDUDeframer(digests: fullDigests, maxDataSegmentLength: 65536)
+                #expect(throws: PDUError.dataDigestMismatch) {
+                    try badDeframer2.drainForConnection(badPad) { _, _ in }
+                }
+            }
+        }
+    }
+
+    @Test("Round 2: Inline per-connection deadline timer times out active tasks and parked window waiters cleanly")
+    func round2InlineDeadlineTimerTimeouts() async throws {
+        // 1. Active in-flight task times out via inline DispatchSourceTimer
+        let (ini1, tgt1) = MemoryPipe.pair()
+        let peer1 = Peer(pipe: tgt1)
+        let conn1 = ISCSIConnection(transport: ini1, login: makeLoginConfig())
+        async let login1 = conn1.login()
+        try await peer1.performLogin(commandWindow: 4)
+        _ = try await login1
+
+        // Drain the command on peer side without answering so it hangs until timeout.
+        let sinkTask = Task { _ = try? await peer1.nextPDU() }
+        defer { sinkTask.cancel() }
+
+        await #expect(throws: DeadlineError.self) {
+            _ = try await conn1.execute(SCSITask(lun: 0, cdb: CDB.testUnitReady()), timeout: .milliseconds(40))
+        }
+        let err1 = await conn1.waitClosed()
+        if case .closed = err1 {
+            // Expected teardown on deadline expiry
+        } else {
+            Issue.record("Expected .closed after inline deadline expiry, got \(err1)")
+        }
+
+        // 2. Parked window waiter times out cleanly when CmdSN window is exhausted
+        let (ini2, tgt2) = MemoryPipe.pair()
+        let peer2 = Peer(pipe: tgt2)
+        let conn2 = ISCSIConnection(transport: ini2, login: makeLoginConfig())
+        async let login2 = conn2.login()
+        try await peer2.performLogin(commandWindow: 1)
+        _ = try await login2
+
+        let holder = Task {
+            try await conn2.execute(SCSITask(lun: 0, cdb: CDB.testUnitReady()), timeout: .seconds(5))
+        }
+        _ = try await peer2.nextPDU() // holder occupies the only CmdSN slot
+
+        await #expect(throws: DeadlineError.self) {
+            _ = try await conn2.execute(SCSITask(lun: 0, cdb: CDB.testUnitReady()), timeout: .milliseconds(40))
+        }
+        holder.cancel()
+        _ = await holder.result
+        await conn2.close()
+
+        // 3. Staggered deadlines: shorter-deadline cmd1 completes before firing;
+        //    timer MUST re-arm for longer-deadline hung cmd2 and time it out cleanly.
+        let (ini3, tgt3) = MemoryPipe.pair()
+        let peer3 = Peer(pipe: tgt3)
+        let conn3 = ISCSIConnection(transport: ini3, login: makeLoginConfig())
+        async let login3 = conn3.login()
+        try await peer3.performLogin(commandWindow: 8)
+        _ = try await login3
+
+        let fastCmd = Task {
+            try await conn3.execute(SCSITask(lun: 0, cdb: CDB.testUnitReady()), timeout: .milliseconds(30))
+        }
+        guard case .scsiCommand(let firstWire) = try await peer3.nextPDU() else {
+            Issue.record("expected fastCmd")
+            return
+        }
+        let hungCmd = Task {
+            try await conn3.execute(SCSITask(lun: 0, cdb: CDB.testUnitReady()), timeout: .milliseconds(90))
+        }
+        _ = try await peer3.nextPDU() // drain hungCmd without replying
+
+        // Complete fastCmd immediately (before 30ms); timer fires at 30ms and must re-arm for 90ms.
+        peer3.expCmdSN = firstWire.cmdSN &+ 2
+        peer3.maxCmdSN &+= 2
+        var okResp = SCSIResponsePDU()
+        okResp.status = 0x00
+        okResp.initiatorTaskTag = firstWire.initiatorTaskTag
+        okResp.statSN = peer3.nextStatSN()
+        okResp.expCmdSN = peer3.expCmdSN
+        okResp.maxCmdSN = peer3.maxCmdSN
+        try await peer3.send(okResp)
+        #expect((try await fastCmd.value).isGood)
+
+        await #expect(throws: DeadlineError.self) {
+            _ = try await hungCmd.value
+        }
+        _ = await conn3.waitClosed()
+    }
+
+    #if canImport(Network)
+    @Test("Round 2: Real loopback TCP DirectAsyncSendTransport pipelining and DispatchData batch benchmark with CRC32C")
+    func round2LoopbackTCPDirectPipelineAndCRC32CBenchmark() async throws {
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        let listener = try NWListener(using: params, on: .any)
+        let queue = DispatchQueue(label: "io.wangan.xvolume.test.r2-loopback-listener")
+        let acceptState = OSAllocatedUnfairLock<(conn: NWConnection?, waiter: CheckedContinuation<NWConnection, any Error>?)>(
+            initialState: (nil, nil)
+        )
+        listener.newConnectionHandler = { newConn in
+            let waiter = acceptState.withLock { s -> CheckedContinuation<NWConnection, any Error>? in
+                if let w = s.waiter { s.waiter = nil; return w }
+                s.conn = newConn
+                return nil
+            }
+            waiter?.resume(returning: newConn)
+        }
+        let readyLock = OSAllocatedUnfairLock(initialState: false)
+        let port: UInt16 = try await withCheckedThrowingContinuation { (c: CheckedContinuation<UInt16, any Error>) in
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if readyLock.withLock({ let p = $0; $0 = true; return !p }) {
+                        c.resume(returning: listener.port?.rawValue ?? 0)
+                    }
+                case .failed(let err):
+                    if readyLock.withLock({ let p = $0; $0 = true; return !p }) {
+                        c.resume(throwing: TransportError.connectFailed("\(err)"))
+                    }
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+        }
+        defer { listener.cancel() }
+
+        let digests = DigestConfig(headerDigest: true, dataDigest: true)
+        let payload4K = Data((0 ..< 4096).map { UInt8(truncatingIfNeeded: ($0 &* 23 &+ 5) ^ ($0 >> 5)) })
+        let payload256K = Data((0 ..< 262_144).map { UInt8(truncatingIfNeeded: ($0 &* 17 &+ 13) ^ ($0 >> 6)) })
+        let readOps = 512
+        let writeOps = 16
+
+        let serverTask = Task {
+            let rawConn: NWConnection = try await withCheckedThrowingContinuation { c in
+                let existing = acceptState.withLock { s -> NWConnection? in
+                    if let conn = s.conn { s.conn = nil; return conn }
+                    s.waiter = c
+                    return nil
+                }
+                if let existing { c.resume(returning: existing) }
+            }
+            let serverTx = LoopbackServerConnection(rawConn)
+            try await serverTx.start()
+            defer { Task { await serverTx.close() } }
+
+            let peer = Peer(pipe: serverTx)
+            try await peer.performLogin(
+                commandWindow: 64,
+                initialR2T: false,
+                immediateData: true,
+                targetMRDSL: 262_144,
+                firstBurstLength: 262_144,
+                maxBurstLength: 262_144,
+                digests: digests
+            )
+            // Serve 512 x 4 KiB reads then 16 x 256 KiB immediate writes.
+            for _ in 0 ..< readOps {
+                guard case .scsiCommand(let cmd) = try await peer.nextPDU() else {
+                    throw ConnectionError.protocolError("expected read command")
+                }
+                peer.expCmdSN = cmd.cmdSN &+ 1
+                peer.maxCmdSN &+= 1
+                var dIn = DataInPDU()
+                dIn.final = true
+                dIn.statusPresent = true
+                dIn.status = 0x00
+                dIn.initiatorTaskTag = cmd.initiatorTaskTag
+                dIn.dataSN = 0
+                dIn.bufferOffset = 0
+                dIn.statSN = peer.nextStatSN()
+                dIn.expCmdSN = peer.expCmdSN
+                dIn.maxCmdSN = peer.maxCmdSN
+                dIn.dataSegment = payload4K
+                try await peer.send(dIn)
+            }
+            for _ in 0 ..< writeOps {
+                guard case .scsiCommand(let cmd) = try await peer.nextPDU() else {
+                    throw ConnectionError.protocolError("expected write command")
+                }
+                #expect(cmd.dataSegment == payload256K)
+                peer.expCmdSN = cmd.cmdSN &+ 1
+                peer.maxCmdSN &+= 1
+                var resp = SCSIResponsePDU()
+                resp.status = 0x00
+                resp.initiatorTaskTag = cmd.initiatorTaskTag
+                resp.statSN = peer.nextStatSN()
+                resp.expCmdSN = peer.expCmdSN
+                resp.maxCmdSN = peer.maxCmdSN
+                try await peer.send(resp)
+            }
+        }
+
+        let clientTx = try await NetworkTransport.connect(host: "127.0.0.1", port: port, timeout: .seconds(5))
+        let connection = ISCSIConnection(
+            transport: clientTx,
+            login: makeLoginConfig(initialR2T: false, immediateData: true, offerDigests: true)
+        )
+        let negotiated = try await connection.login()
+        #expect(negotiated.parameters.headerDigest && negotiated.parameters.dataDigest)
+
+        let clock = ContinuousClock()
+        let tRead = clock.now
+        let qd = 32
+        let perWorker = readOps / qd
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0 ..< qd {
+                group.addTask {
+                    for _ in 0 ..< perWorker {
+                        let res = try await connection.executeBlockIO(
+                            lun: 0,
+                            cdb16: InlineCDB16.read16(lba: 0, blocks: 8, fua: false),
+                            direction: .read(expected: 4096),
+                            timeout: .seconds(5)
+                        )
+                        #expect(res.isGood && res.data == payload4K)
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+        let readDur = tRead.duration(to: clock.now)
+
+        let tWrite = clock.now
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0 ..< writeOps {
+                group.addTask {
+                    let res = try await connection.executeBlockIO(
+                        lun: 0,
+                        cdb16: InlineCDB16.write16(lba: 0, blocks: 512, fua: false),
+                        direction: .write(payload256K),
+                        timeout: .seconds(5)
+                    )
+                    #expect(res.isGood)
+                }
+            }
+            try await group.waitForAll()
+        }
+        let writeDur = tWrite.duration(to: clock.now)
+
+        let readSec = Double(readDur.components.seconds) + Double(readDur.components.attoseconds) * 1e-18
+        let writeSec = Double(writeDur.components.seconds) + Double(writeDur.components.attoseconds) * 1e-18
+        let iops = Double(readOps) / max(readSec, 1e-6)
+        let writeMBps = (Double(writeOps * payload256K.count) / (1024.0 * 1024.0)) / max(writeSec, 1e-6)
+        print(String(format: "[perf] Loopback TCP DirectPipeline (CRC32C): QD=32 4KiB=%.0f IOPS (%.1fms), 256KiB write=%.1f MiB/s (%.1fms)",
+                     iops, readSec * 1000, writeMBps, writeSec * 1000))
+        #expect(iops > 500.0 && writeMBps > 50.0)
+
+        try await serverTask.value
+        await connection.close()
+    }
+    #endif
 }
