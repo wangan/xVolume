@@ -146,6 +146,10 @@ struct DextBridgePerfTests {
             state.withLock { $0.completed.count }
         }
 
+        func pendingCount() -> Int {
+            state.withLock { $0.pending.count }
+        }
+
         func waitForCompletion(tag: UInt64) async {
             let alreadyDone = state.withLock { $0.completionCounts[tag, default: 0] > 0 }
             if alreadyDone { return }
@@ -2191,5 +2195,186 @@ struct DextBridgePerfTests {
             didThrow = true
         }
         #expect(didThrow, "Nonisolated fastSessions must immediately reject logged-out handles")
+    }
+
+    // MARK: - 13. Round 2: Mid-Batch Cancellation Wind-Down Safety (Zero Leaked Fetched Tasks)
+
+    @Test("Round 2: Mid-batch cancel during write-back context-switch or SYNCHRONIZE CACHE drain leaves 0 unanswered fetched tasks")
+    func round2PumpMidBatchCancelZeroTaskLeaks() async throws {
+        // Exercises BOTH cancellation points where `pump()` suspends mid-batch inside
+        // `dispatchWriteBackUnits` (when `taskTracker` is at `frontendLimit == 256`):
+        //   Mode 0: `SYNCHRONIZE CACHE` draining 2 disjoint dirty extents (cancels before `task` enters `passthroughBatch`)
+        //   Mode 1: `stageRun` with mismatched LUN draining 2 disjoint dirty extents (cancels before `stageRun` is staged)
+        for mode in [0, 1] {
+            let iqn = "iqn.2026-12.io.wangan.xvolume:r2-cancel-midbatch-\(mode)"
+            let disk = RAMDisk(blockSize: 4096, capacityBlocks: 1024)
+            let pipeBox = OSAllocatedUnfairLock<GatedWireLink.Pipe?>(initialState: nil)
+            let bgTasks = OSAllocatedUnfairLock<[Task<Void, Never>]>(initialState: [])
+            let core = DaemonCore(initiatorName: "iqn.2026-12.io.wangan.xvolume:r2-cancel-init-\(mode)") { _, _, _ in
+                let (ini, tgt, tgtToIni) = GatedWireLink.pair(oneWayDelay: .microseconds(100))
+                pipeBox.withLock { $0 = tgtToIni }
+                var cfg = MockTargetConfig()
+                cfg.targetName = iqn
+                let target = MockTarget(config: cfg, disk: disk, transport: tgt)
+                let t = Task { await target.run() }
+                bgTasks.withLock { $0.append(t) }
+                return ini
+            }
+            let handle = try await core.login(host: "mock", port: 3260, targetIQN: iqn, lun: 0)
+            try await core.enableBarrierManagedWriteCache(handle)
+            defer {
+                Task {
+                    try? await core.logout(handle)
+                    for t in bgTasks.withLock({ $0 }) { t.cancel() }
+                }
+            }
+
+            let transport = PerfDextTransport()
+            let bridge = DextBridge(transport: transport, maxInFlight: 32, prefetchWindowDepth: 0, taskTimeout: .seconds(10))
+            let pumpTask = Task { _ = await bridge.run(handle: handle, core: core, publishLUN: true) }
+            let pubDl = ContinuousClock.now + .seconds(3)
+            while await bridge.lunBlockSize == 0 && ContinuousClock.now < pubDl {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+
+            let pipe = try #require(pipeBox.withLock { $0 })
+            await pipe.setPaused(true)
+
+            // 1. Saturate `taskTracker` to `frontendLimit - 1` (255) with paused FUA reads
+            //    on disjoint LBAs (20..274). Each uses its own non-coalesceable gap (+2 LBAs).
+            var allTags: [UInt64] = []
+            var nextTag: UInt64 = UInt64(1_000_000 + mode * 10_000)
+            var blockerTasks: [FetchedTask] = []
+            blockerTasks.reserveCapacity(255)
+            for i in 0 ..< 255 {
+                let tag = nextTag; nextTag &+= 1
+                allTags.append(tag)
+                blockerTasks.append(FetchedTask(
+                    taskTag: tag,
+                    slotIndex: UInt64(i),
+                    direction: DextDirection.read,
+                    transferLength: 4096,
+                    cdb: Self.makeRead16CDB(lba: UInt64(20 + i * 2), blocks: 1, fua: true),
+                    cdbLength: 16
+                ))
+            }
+            transport.enqueue(blockerTasks)
+            let drainBlockerDl = ContinuousClock.now + .seconds(3)
+            while transport.pendingCount() > 0 && ContinuousClock.now < drainBlockerDl {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            // Give pump a brief beat to finish spawning all 255 blocker tasks into `taskTracker`.
+            try await Task.sleep(for: .milliseconds(15))
+            #expect(transport.pendingCount() == 0)
+
+            // 2. Enqueue ONE batch that:
+            //    - Stages 2 disjoint non-FUA writes (LBA 0 and LBA 10) into `writeBackCoalescer`
+            //      (early GOOD completions; leaves `activeCount == 255` with 2 dirty extents).
+            //    - Immediately triggers a 2-unit `dispatchWriteBackUnits(drainAll())`:
+            //        * Unit 1 takes slot 256 (`activeCount == 256` -> at capacity!)
+            //        * Unit 2 suspends at `await taskTracker.waitForCapacity()` MID-BATCH!
+            transport.writeSlot(255, data: Data(repeating: 0xAB, count: 4096))
+            let wbTag1 = nextTag; nextTag &+= 1
+            let wbTag2 = nextTag; nextTag &+= 1
+            allTags.append(wbTag1)
+            allTags.append(wbTag2)
+            var triggerBatch: [FetchedTask] = [
+                FetchedTask(
+                    taskTag: wbTag1,
+                    slotIndex: 255,
+                    targetID: 0,
+                    lun: 0,
+                    direction: DextDirection.write,
+                    transferLength: 4096,
+                    cdb: Self.makeWrite16CDB(lba: 0, blocks: 1, fua: false),
+                    cdbLength: 16
+                ),
+                FetchedTask(
+                    taskTag: wbTag2,
+                    slotIndex: 255,
+                    targetID: 0,
+                    lun: 0,
+                    direction: DextDirection.write,
+                    transferLength: 4096,
+                    cdb: Self.makeWrite16CDB(lba: 10, blocks: 1, fua: false),
+                    cdbLength: 16
+                ),
+            ]
+            var mustBeFailedTags: [UInt64] = []
+            if mode == 0 {
+                // Mode 0: SYNCHRONIZE CACHE + trailing READ suspended mid-drain.
+                let syncTag = nextTag; nextTag &+= 1
+                let tailReadTag = nextTag; nextTag &+= 1
+                allTags.append(contentsOf: [syncTag, tailReadTag])
+                mustBeFailedTags = [syncTag, tailReadTag]
+                triggerBatch.append(FetchedTask(
+                    taskTag: syncTag,
+                    slotIndex: 255,
+                    targetID: 0,
+                    lun: 0,
+                    direction: DextDirection.none,
+                    transferLength: 0,
+                    cdb: Self.makeSyncCache10CDB(),
+                    cdbLength: 10
+                ))
+                triggerBatch.append(FetchedTask(
+                    taskTag: tailReadTag,
+                    slotIndex: 255,
+                    targetID: 0,
+                    lun: 0,
+                    direction: DextDirection.read,
+                    transferLength: 4096,
+                    cdb: Self.makeRead16CDB(lba: 14, blocks: 1, fua: true),
+                    cdbLength: 16
+                ))
+            } else {
+                // Mode 1: 4 non-FUA writes on `lun: 1` (context mismatch) suspended before staging.
+                for k in 0 ..< 4 {
+                    let sTag = nextTag; nextTag &+= 1
+                    allTags.append(sTag)
+                    mustBeFailedTags.append(sTag)
+                    triggerBatch.append(FetchedTask(
+                        taskTag: sTag,
+                        slotIndex: 255,
+                        targetID: 0,
+                        lun: 1,
+                        direction: DextDirection.write,
+                        transferLength: 4096,
+                        cdb: Self.makeWrite16CDB(lba: UInt64(500 + k), blocks: 1, fua: false),
+                        cdbLength: 16
+                    ))
+                }
+            }
+
+            transport.enqueue(triggerBatch)
+            // Wait until the trigger batch has been popped AND `wbTag1`/`wbTag2` received early GOOD,
+            // confirming `pump()` is suspended mid-batch at `dispatchWriteBackUnits`!
+            let midBatchDl = ContinuousClock.now + .seconds(3)
+            while (transport.pendingCount() > 0 || transport.completionCount(for: wbTag2) == 0) && ContinuousClock.now < midBatchDl {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            #expect(transport.pendingCount() == 0)
+            #expect(transport.completedRecord(for: wbTag1)?.status == 0x00)
+            #expect(transport.completedRecord(for: wbTag2)?.status == 0x00)
+            for t in mustBeFailedTags {
+                #expect(transport.completionCount(for: t) == 0, "Task \(t) should still be waiting mid-batch before cancel")
+            }
+
+            // 3. Cancel `pumpTask` while suspended mid-batch -> MUST exit promptly and
+            //    answer 100% of fetched tasks (ZERO leaked tasks)!
+            pumpTask.cancel()
+            _ = await pumpTask.value
+            await pipe.setPaused(false)
+
+            #expect(transport.completedCount() == allTags.count,
+                    "Mode \(mode): every fetched task must receive a completion on mid-batch cancel (got \(transport.completedCount()) / \(allTags.count))")
+            for t in allTags {
+                #expect(transport.completionCount(for: t) == 1, "Mode \(mode): tag \(t) must complete exactly once")
+            }
+            for t in mustBeFailedTags {
+                #expect(transport.completedRecord(for: t)?.status == 0x02,
+                        "Mode \(mode): unserviced mid-batch task \(t) must receive CHECK CONDITION (0x02)")
+            }
+        }
     }
 }

@@ -10021,7 +10021,6 @@ private func pump(link: any DextTaskTransport,
             }
 
             if !inlineReadCands.isEmpty {
-                unownedBatchStart = batchIndex
                 inlineDirectHits.removeAll(keepingCapacity: true)
                 inlineLookaheads.removeAll(keepingCapacity: true)
 
@@ -10089,6 +10088,7 @@ private func pump(link: any DextTaskTransport,
                         )
                     }
                 }
+                unownedBatchStart = batchIndex
             }
         }
 
@@ -10145,9 +10145,10 @@ private func pump(link: any DextTaskTransport,
                     stageRun.append(cand)
                     nextIdx += 1
                 }
-                batchIndex = nextIdx
-                unownedBatchStart = batchIndex
 
+                // Keep `unownedBatchStart` at the start of `stageRun` across the
+                // context-switch drain `await` so cancellation parks all `stageRun`
+                // tasks cleanly into `table.drain()`.
                 if !writeBackCoalescer.contextMatches(
                     targetID: firstCand.task.targetID,
                     lun: firstCand.task.lun,
@@ -10213,9 +10214,14 @@ private func pump(link: any DextTaskTransport,
                             senseLength: 0
                         ))
                     }
-                    if earlyCompletions.count >= DextWireABI.batchMaxItems {
-                        flushEarlyCompletions()
-                    }
+                }
+                // Every task in `stageRun` is now accounted for in `earlyCompletions`
+                // or `passthroughBatch`; safe to advance `batchIndex` / `unownedBatchStart`.
+                batchIndex = nextIdx
+                unownedBatchStart = batchIndex
+
+                if earlyCompletions.count >= DextWireABI.batchMaxItems {
+                    flushEarlyCompletions()
                 }
                 if anyReachedTarget {
                     let activeNow = wbBudget.activeBytes
@@ -10232,12 +10238,12 @@ private func pump(link: any DextTaskTransport,
                 continue
             }
 
-            batchIndex += 1
-            unownedBatchStart = batchIndex
             let isWrite = task.opcode == SCSIOpcode.write10 || task.opcode == SCSIOpcode.write16
             let isRead = task.opcode == SCSIOpcode.read10 || task.opcode == SCSIOpcode.read16
 
             // Non-write-back task (READ, FUA=1 WRITE, SYNCHRONIZE CACHE, large WRITE, TUR, or faulted slot).
+            // Keep `unownedBatchStart` at `batchIndex` across every drain `await`
+            // so cancelling mid-drain still parks `task` into `table.drain()`.
             flushEarlyCompletions()
             if !writeBackCoalescer.isEmpty {
                 if task.opcode == SCSIOpcode.testUnitReady {
@@ -10270,6 +10276,8 @@ private func pump(link: any DextTaskTransport,
             }
 
             passthroughBatch.append(task)
+            batchIndex += 1
+            unownedBatchStart = batchIndex
         }
 
         flushEarlyCompletions()
