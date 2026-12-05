@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      DriverKit dext entitlements. All are RESTRICTED and must be granted by
+      Apple (request at developer.apple.com/system-extensions). For local
+      development before the grant: `systemextensionsctl developer on` + SIP
+      disabled inside the test VM lets you self-assert these.
+    -->
+    <key>com.apple.developer.driverkit</key>
+    <true/>
+    <key>com.apple.developer.driverkit.family.scsicontroller</key>
+    <true/>
+    <!--
+      Paired user-client access control (no allow-any-userclient-access):
+      1. The kernel requires the opener to hold
+         `com.apple.developer.driverkit.userclient-access` naming
+         `io.wangan.xvolume.dext` (configured in
+         apps/xvold/xvold.entitlements for Apple-provisioned DriverKit builds,
+         and declared in Info.plist IOServiceDEXTEntitlements).
+      2. xVolumeUserClient::Start, CopyClientMemoryForType, and ExternalMethod
+         independently verify CopyClientEntitlements() fail-closed before
+         exposing the controller, shared payload arena, or task selectors.
+    -->
+</dict>
+</plist>

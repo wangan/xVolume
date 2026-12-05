@@ -1,0 +1,396 @@
+name: CI
+
+# Automatic GitHub-hosted CI triggers are disabled; builds and verification run locally.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# One pinned toolchain for every job: Xcode 27.1 and its macOS 27.0 SDK, on
+# GitHub's Xcode 27 image (`xcode-27`, macOS 27, Apple silicon). Pinned rather
+# than taken from the image default, which moves between image releases (that
+# image also carries 27.0 and a 27.2 release candidate). It is the Xcode used
+# for local builds, so CI and local builds agree.
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+
+jobs:
+  package:
+    name: Package tests
+    # macOS 27 like everything else. The package itself declares .macOS(.v15)
+    # and does build there, but nothing ships to 15 — testing on it measures a
+    # configuration no user has. Nothing in CI runs on macOS 26 any more; the
+    # 26.x test VM is where 26 behaviour gets checked.
+    runs-on: xcode-27
+    # Read-only like every job that runs repository code. The badge push
+    # needs write, and has a job of its own below that builds nothing.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Show toolchain
+        run: swift --version
+
+      # The protocol engine, the daemon core, and everything that crosses XPC.
+      # No signing, no Xcode project, no FSKit — this half of the codebase is
+      # deliberately free of platform I/O so it can be tested anywhere.
+      - name: swift build (all 3 configurations)
+        run: |
+          swift build
+          swift build -Xswiftc -DXVOLUME_DRIVERKIT
+          swift build -Xswiftc -DXVOLUME_DRIVERKIT -Xswiftc -DXVOLUME_DRIVERKIT_STANDALONE
+
+      - name: Verify NVMeKit has zero iSCSIKit dependency
+        run: |
+          swift package dump-package | python3 -c "import json, sys; d = json.load(sys.stdin); t = [x for x in d['targets'] if x['name'] == 'NVMeKit'][0]; deps = [x.get('byName', [None])[0] for x in t['dependencies']]; assert deps == ['XVolumeCore'], deps; print('NVMeKit deps:', deps)"
+
+      # Serial on purpose. Several tests bound real durations — `withDeadline`
+      # asserts that a 100 ms deadline has fired 2 s later, and the flush-policy
+      # tests wait on a periodic timer. Those margins are generous on a
+      # developer's machine and not on a 3-core runner: at 233 tests in parallel
+      # CI was green, and at 316 both DeadlineTests failed deterministically on
+      # two consecutive runs while passing locally every time. Saturating the
+      # cores does not make a timeout wrong, it makes every continuation late,
+      # so the suite was measuring the runner rather than the code.
+      #
+      # Costs ~17 s against ~8 s. Cheaper than a red CI nobody trusts.
+      #
+      # Coverage is instrumented on every run, PRs included, so that the badge
+      # branch is never produced by a build configuration nobody else exercises.
+      # The log is kept because swift-testing's per-bundle "Test run with N
+      # tests" lines are where the test count on the badge comes from.
+      - name: swift test
+        run: |
+          set -o pipefail
+          swift test --no-parallel --enable-code-coverage 2>&1 | tee "$RUNNER_TEMP/swift-test.log"
+
+      # Computed on every run, including pull requests, and printed. Only the
+      # push below is main-only. Coverage that is calculated only where it is
+      # published is coverage nobody sees while deciding whether to merge —
+      # and the number moved 88.5% -> 86.6% the day the FSKit extension's data
+      # path became measurable, which is exactly the kind of change worth
+      # seeing on the pull request that causes it.
+      - name: Coverage
+        run: |
+          set -euo pipefail
+          scripts/coverage-badges.sh "$RUNNER_TEMP/swift-test.log" "$RUNNER_TEMP/badges"
+
+      - name: Keep the badges for the publishing job
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: badges
+          path: ${{ runner.temp }}/badges
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Strict cooperative pool regression (ArchitectureBenchmarkTests, BlockStorageEngineTests, FSKitAsyncDataPathTests)
+        run: |
+          LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 swift test --no-parallel --enable-code-coverage --skip-build --filter "ArchitectureBenchmarkTests|BlockStorageEngineTests|FSKitAsyncDataPathTests"
+
+      - name: Script & DriverKit C++ unit tests
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+
+  # Derived data, not history: one orphan commit holding two shields.io
+  # endpoint documents, force-pushed over whatever was there. Main only — a
+  # pull request must not be able to move the numbers the README shows.
+  #
+  # Its own job because it is the only thing in CI that needs a write token,
+  # and the test job runs the whole suite and every dependency it builds: a
+  # job-wide write token there was a repository write for any code the tests
+  # execute. This job checks nothing out and runs nothing but git.
+  #
+  # The badge is only refreshed when the suite is green, since this job needs
+  # the package job to pass. A red run therefore leaves a stale count standing
+  # next to a red build badge, which is the honest pairing.
+  badges:
+    name: Publish the tests and coverage badges
+    needs: package
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: badges
+          path: ${{ runner.temp }}/badges
+
+      - name: Push them to the badges branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/badges"
+          git init -q -b badges
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Badges for $SHA" -m "Published by .github/workflows/ci.yml."
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" \
+            badges:refs/heads/badges
+          echo "pushed $(git ls-files | tr '\n' ' ')to refs/heads/badges"
+
+  hygiene:
+    name: Project hygiene
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install XcodeGen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/install-build-tools.sh "$RUNNER_TEMP/tools" xcodegen
+
+      # The highest-value check in this repo.
+      #
+      # The .pbxproj once carried a hand-patched "Embed ExtensionKit Extensions"
+      # phase that apps/project.yml did not declare, so a plain `xcodegen
+      # generate` silently produced an app with **no filesystem module** and no
+      # build error — a DMG that could not possibly work, from a build that
+      # looked clean. This makes that impossible to reintroduce.
+      - name: The generated project matches project.yml
+        run: |
+          # SWIFT_DETERMINISTIC_HASHING=1: without it, xcodegen's ordering of
+          # same-named build phases (two "Embed Dependencies" copy-files
+          # phases, one per embed destination) comes from Swift Dictionary
+          # iteration order, which is randomized per process — making this
+          # drift check a coin flip between two equally valid orderings of an
+          # unchanged project.yml. Confirmed by running xcodegen generate six
+          # times in a row without it and getting a spurious diff on half.
+          cd apps && SWIFT_DETERMINISTIC_HASHING=1 xcodegen generate
+          cd ..
+          if ! git diff --quiet -- apps/xVolume.xcodeproj/project.pbxproj; then
+            echo "::error::apps/project.yml and the committed .pbxproj have diverged."
+            echo "Run 'cd apps && SWIFT_DETERMINISTIC_HASHING=1 xcodegen generate' and commit the result."
+            git --no-pager diff -- apps/xVolume.xcodeproj/project.pbxproj
+            exit 1
+          fi
+          echo "no drift"
+
+      - name: Every plist parses
+        run: |
+          find . -name '*.plist' \
+            -not -path './.git/*' -not -path '*/build/*' -not -path '*.xcodeproj/*' \
+            -print0 | xargs -0 plutil -lint
+
+      # There were two LaunchDaemon plists once, in different directories,
+      # disagreeing about Program vs ProgramArguments and about log paths, with
+      # nothing to say which was real. SMAppService resolves a daemon by its
+      # plist *filename*, so a second copy is not redundancy — it is an
+      # ambiguity that only shows up as "approved but nothing happens".
+      - name: Exactly one LaunchDaemon plist
+        run: |
+          count=$(find apps -name 'io.wangan.xvolume.daemon.plist' | wc -l | tr -d ' ')
+          if [ "$count" -ne 1 ]; then
+            echo "::error::expected exactly one daemon plist under apps/, found $count"
+            find apps -name 'io.wangan.xvolume.daemon.plist'
+            exit 1
+          fi
+          echo "one daemon plist, as expected"
+
+      # The Label must equal the filename minus .plist, or SMAppService
+      # registers a service that can never be looked up again — including by
+      # unregister(), leaving the user a root daemon they cannot remove. It is
+      # silent at build time and at register() time. release.sh asserts this on
+      # the built bundle; this catches it in the source.
+      - name: The daemon's Label matches its filename
+        run: |
+          plist=apps/xVolumeApp/LaunchDaemons/io.wangan.xvolume.daemon.plist
+          label=$(plutil -extract Label raw "$plist")
+          expected=$(basename "$plist" .plist)
+          if [ "$label" != "$expected" ]; then
+            echo "::error::Label '$label' does not match filename '$expected.plist'"
+            exit 1
+          fi
+          grep -q '<key>BundleProgram</key>' "$plist" || {
+            echo "::error::the daemon plist must use BundleProgram, not an absolute Program path"
+            exit 1
+          }
+          echo "Label and BundleProgram are correct"
+
+      - name: Privacy and hygiene checks
+        run: |
+          python3 - <<'PY'
+          import pathlib, plistlib, re, subprocess, sys
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          errors = []
+
+          # 1. Never track private keys, certificates, provisioning profiles, or secret files.
+          forbidden_ext = (".p12", ".p8", ".pem", ".key", ".cer", ".provisionprofile", ".mobileprovision", ".secret")
+          for f in tracked:
+              if f.endswith(forbidden_ext) or pathlib.Path(f).name in (".secret", ".mutual-secret"):
+                  errors.append(f"forbidden tracked secret/profile file: {f}")
+
+          # 2. Keep team ID placeholders empty/templated in checked-in config and generated project.
+          proj = pathlib.Path("apps/project.yml").read_text(encoding="utf-8")
+          team_lines = re.findall(r'^\s*DEVELOPMENT_TEAM:\s*(.*?)\s*$', proj, re.M)
+          if not team_lines or any(val != '""' for val in team_lines):
+              errors.append(f'every DEVELOPMENT_TEAM in apps/project.yml must be "" (found {team_lines})')
+          pbx = pathlib.Path("apps/xVolume.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+          pbx_teams = re.findall(r'^\s*DEVELOPMENT_TEAM\s*=\s*(.*?)\s*;\s*$', pbx, re.M)
+          if not pbx_teams or any(val != '""' for val in pbx_teams):
+              errors.append(f'every DEVELOPMENT_TEAM in project.pbxproj must be "" (found {pbx_teams})')
+          export_data = plistlib.loads(pathlib.Path("packaging/ExportOptions-DeveloperID.plist").read_bytes())
+          if export_data.get("teamID") != "REPLACE_WITH_TEAM_ID":
+              errors.append("packaging/ExportOptions-DeveloperID.plist teamID must be REPLACE_WITH_TEAM_ID")
+
+          # 3. Never commit allow-any-userclient-access as a key in any entitlements plist.
+          for f in tracked:
+              if f.endswith(".entitlements"):
+                  p = pathlib.Path(f)
+                  if not p.is_file():
+                      continue
+                  data = plistlib.loads(p.read_bytes())
+                  if any("allow-any-userclient-access" in k for k in data.keys()):
+                      errors.append(f"allow-any-userclient-access must not be enabled in tracked entitlements: {f}")
+
+          # 4. Scan text files for real /Users/<name> paths, embedded private keys, and private IPs in Markdown docs.
+          allowed_users = {"example-user", "example-user2", "other", "another", "Shared", "a", "b", "x"}
+          user_re = re.compile(r"/Users/([A-Za-z0-9._-]+)")
+          privkey_re = re.compile("-----BEGIN " + r"(?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
+          rfc1918_re = re.compile(
+              r"\b(?:"
+              r"192\.168\.\d{1,3}(?:\.\d{1,3}|/\d{1,2})"
+              r"|10\.\d{1,3}(?:\.\d{1,3}\.\d{1,3}|(?:\.\d{1,3})?/\d{1,2})"
+              r"|172\.(?:1[6-9]|2\d|3[01])\.(?:\d{1,3}\.\d{1,3}|\d{1,3}/\d{1,2}|/\d{1,2})"
+              r")\b"
+          )
+          ipv6_ula_re = re.compile(r"\bfd[0-9a-fA-F]{2}:[0-9a-fA-F:]+\b")
+          for f in tracked:
+              if f.endswith((".png", ".jpg", ".jpeg", ".icns")):
+                  continue
+              p = pathlib.Path(f)
+              if not p.is_file():
+                  continue
+              text = p.read_text(encoding="utf-8", errors="ignore")
+              for m in user_re.finditer(text):
+                  if m.group(1) not in allowed_users:
+                      errors.append(f"non-placeholder home path /Users/{m.group(1)} in {f}")
+              if privkey_re.search(text):
+                  errors.append(f"embedded private key header in {f}")
+              if f.endswith(".md"):
+                  for m in rfc1918_re.finditer(text):
+                      errors.append(f"RFC 1918 private IP/CIDR {m.group(0)} in documentation {f} (use RFC 5737 192.0.2.0/24 or 198.51.100.0/24)")
+                  for m in ipv6_ula_re.finditer(text):
+                      errors.append(f"IPv6 ULA {m.group(0)} in documentation {f} (use RFC 3849 2001:db8::/32)")
+
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}", file=sys.stderr)
+              sys.exit(1)
+          print("privacy and hygiene checks passed")
+          PY
+
+  app:
+    name: App build
+    # Built against the macOS 27 SDK with a 26.0 deployment target, so the app
+    # still installs on 26: anything newer than 26 must be availability-gated,
+    # and against the 27 SDK the compiler is what enforces that. The step
+    # below fails the job outright if the image ever hands it another SDK,
+    # rather than letting that surface deep in the extension.
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          sdk=$(xcrun --sdk macosx --show-sdk-version)
+          echo "macOS SDK $sdk from $DEVELOPER_DIR"
+          case "$sdk" in
+            27|27.*) ;;
+            *) echo "::error::expected a macOS 27 SDK, got ${sdk:-none}"; exit 1 ;;
+          esac
+
+      # Pre-populate SwiftPM's sharedBinaryArtifactsCacheDirectory for Sparkle 2.10.1
+      # via the official GitHub Release Asset API with strict pinned SHA-256 verification,
+      # avoiding transient HTTP 504s from github.com/.../releases/download/... while
+      # preserving SwiftPM's own manifest checksum verification.
+      - name: Cache verified Sparkle binary artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/install-build-tools.sh "$RUNNER_TEMP/tools" sparkle
+
+      # No signing: this is a compile check. scripts/release.sh is what asserts
+      # the things that matter about a shipping artifact. The committed
+      # .xcodeproj is verified against project.yml by the Project hygiene job.
+      - name: Build
+        run: |
+          cd apps
+          xcodebuild -project xVolume.xcodeproj \
+            -scheme 'xVolume' -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/app-derived" \
+            CODE_SIGNING_ALLOWED=NO build
+
+      - name: Verify built app bundle structure and explicit CFBundleExecutable keys
+        run: |
+          ./scripts/verify-app-bundle.sh "$RUNNER_TEMP/app-derived/Build/Products/Release/xVolume.app"
+
+      - name: Build and verify unsigned app bundle via build-app-unsigned.sh
+        run: |
+          ./scripts/build-app-unsigned.sh "$RUNNER_TEMP/unsigned"
+          ./scripts/verify-app-bundle.sh "$RUNNER_TEMP/unsigned/xVolume.app"
+
+      - name: Signing readiness check (marks incomplete when Developer ID is missing)
+        run: ./scripts/check-signing.sh --json-output "$RUNNER_TEMP/signing-check.json"
+
+  dext:
+    name: DriverKit dext build
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Probe DriverKit SDK
+        run: |
+          xcodebuild -version
+          dk_sdk=$(xcrun --sdk driverkit --show-sdk-version)
+          dk_path=$(xcrun --sdk driverkit --show-sdk-path)
+          echo "DriverKit SDK $dk_sdk at $dk_path"
+          [ -n "$dk_sdk" ] && [ -d "$dk_path" ]
+
+      - name: Cache verified Sparkle binary artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/install-build-tools.sh "$RUNNER_TEMP/tools" sparkle
+
+      - name: Build xVolumeDext (unsigned compile-only)
+        run: |
+          cd apps
+          xcodebuild -project xVolume.xcodeproj \
+            -scheme 'xVolumeDext' -configuration Release \
+            -derivedDataPath "$RUNNER_TEMP/dext-derived" \
+            CODE_SIGNING_ALLOWED=NO build
+          info_plist=$(find "$RUNNER_TEMP/dext-derived/Build/Products" \
+            -path '*/io.wangan.xvolume.dext*/Info.plist' \
+            -not -path '*.dSYM/*' -type f | head -1)
+          if [ -z "$info_plist" ]; then
+            echo "::error::expected dext Info.plist not found under $RUNNER_TEMP/dext-derived/Build/Products"
+            find "$RUNNER_TEMP/dext-derived" -maxdepth 6
+            exit 1
+          fi
+          plutil -lint "$info_plist"
+          exec_name=$(plutil -extract CFBundleExecutable raw "$info_plist")
+          bundle_dir=$(dirname "$info_plist")
+          if [ -f "$bundle_dir/$exec_name" ]; then
+            dext_bin="$bundle_dir/$exec_name"
+          elif [ -f "$bundle_dir/MacOS/$exec_name" ]; then
+            dext_bin="$bundle_dir/MacOS/$exec_name"
+          else
+            echo "::error::expected dext executable '$exec_name' not found next to $info_plist"
+            find "$bundle_dir" -maxdepth 3
+            exit 1
+          fi
+          echo "Built DriverKit dext binary: $dext_bin"
+          file "$dext_bin"
+          lipo -archs "$dext_bin"
+
+

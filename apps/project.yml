@@ -1,0 +1,274 @@
+# XcodeGen project for the xVolume app + extensions.
+# Regenerate with:  cd apps && xcodegen generate
+# Then open xVolume.xcodeproj, set your signing team, and build.
+#
+# The core and protocol engines live in the parent SwiftPM package and are
+# referenced as a local package so the app/extensions share the exact code
+# that the test suite and real-target verification exercise.
+
+name: xVolume
+options:
+  bundleIdPrefix: io.wangan.xvolume
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+
+packages:
+  xVolume:
+    path: ..
+  # Sparkle lives here rather than in Package.swift on purpose: it must not
+  # become a dependency of XVolumeCore, which the FSKit extension and the daemon
+  # both link. An updater has no business inside a filesystem extension or a
+  # root daemon.
+  # Exact, not `from:`: with no Package.resolved committed for the app, a
+  # range resolved to whatever 2.x was newest on the day of each release —
+  # code nobody had reviewed, built into a signed update with the Sparkle
+  # private key on the machine. 2.10.1 was the newest release, and what
+  # builds were resolving to, when this was pinned. Move it deliberately.
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.10.1
+
+settings:
+  base:
+    # Fill in your Apple Developer team (or pass XVOLUME_TEAM_ID / DEVELOPMENT_TEAM to release.sh).
+    DEVELOPMENT_TEAM: ""
+    # Automatic signing is enough for the Developer ID release, verified: with
+    # -allowProvisioningUpdates, Xcode registers both App IDs, enables the FSKit
+    # Module capability and mints "Mac Team Direct Provisioning Profile" for the
+    # app and the appex, and `-exportArchive method: developer-id` produces
+    # Developer ID Application signatures with hardened runtime, a secure
+    # timestamp and an embedded .provisionprofile carrying
+    # com.apple.developer.fskit.fsmodule. No manual profile management, and no
+    # entitlement request to Apple — see docs/entitlements.md.
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.9.0"
+    CURRENT_PROJECT_VERSION: "57"
+    # When building the DriverKit stack with an Apple-approved DriverKit profile
+    # (or in a test VM), pass XVOLD_CODE_SIGN_ENTITLEMENTS=xvold/xvold.entitlements
+    # so the actual IOServiceOpen caller (`xvold`) carries narrow
+    # `com.apple.developer.driverkit.userclient-access` for
+    # `io.wangan.xvolume.dext`. Left empty by default in FSKit
+    # builds so `amfid` under enabled SIP never kills `xvold` for
+    # self-asserting an unprovisioned DriverKit entitlement.
+    XVOLD_CODE_SIGN_ENTITLEMENTS: ""
+
+targets:
+  # ---- Container app ----
+  xVolumeApp:
+    type: application
+    platform: macOS
+    sources:
+      # xvolume.icon is an Icon Composer bundle (macOS 26+). It must be a
+      # single file reference in the Resources phase, not walked as a directory
+      # of loose PNGs and JSON — actool consumes the bundle whole. Hence the
+      # exclude plus the explicit `type: file` entry.
+      - path: xVolumeApp
+        excludes:
+          - "xvolume.icon/**"
+          - "LaunchDaemons/**"
+      - path: xVolumeApp/xvolume.icon
+        type: file
+      # SMAppService.daemon(plistName:) looks here, and nowhere else.
+      - path: xVolumeApp/LaunchDaemons/io.wangan.xvolume.daemon.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchDaemons
+    # The default shipping app embeds the FSKit extension and nothing else.
+    #
+    # The dext is deliberately NOT a dependency of xVolumeApp: its DriverKit
+    # entitlements are approval-gated by Apple, so including it makes a plain
+    # Developer ID export fail at profile resolution. It builds via the
+    # xVolumeDext scheme below. See docs/entitlements.md.
+    dependencies:
+      # The setup flow and the GUI speak XVolumeDaemonProtocol directly.
+      - package: xVolume
+        product: XVolumeCore
+      - package: Sparkle
+      - target: xVolumeFSExtension
+        embed: true
+      # Contents/MacOS/xvold, covered by the signed bundle and notarization,
+      # and addressed relatively via SMAppService BundleProgram.
+      - target: xvold
+        embed: true
+        copy:
+          destination: executables
+      - target: DockTilePlugin
+        embed: true
+        copy:
+          destination: plugins
+    settings:
+      base:
+        PRODUCT_NAME: "xVolume"
+        PRODUCT_BUNDLE_IDENTIFIER: io.wangan.xvolume
+        INFOPLIST_FILE: xVolumeApp/Info.plist
+        CODE_SIGN_ENTITLEMENTS: xVolumeApp/xVolumeApp.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        # Names the Icon Composer bundle above, without its extension. actool
+        # compiles it into Assets.car and stamps CFBundleIconName.
+        ASSETCATALOG_COMPILER_APPICON_NAME: xvolume
+
+  # ---- The daemon ----
+  # Built by Xcode rather than by `swift build` so that one archive produces
+  # every binary the product ships, all signed with the same Developer ID and
+  # all covered by a single notarization submission. The SwiftPM executable
+  # target stays for `swift run xvold` in the dev loop; this compiles the same
+  # sources against the same package products.
+  xvold:
+    type: tool
+    platform: macOS
+    sources:
+      - ../Sources/xvold
+    dependencies:
+      - package: xVolume
+        product: XVolumeCore
+      - package: xVolume
+        product: XVolumeDaemonKit
+    settings:
+      base:
+        PRODUCT_NAME: xvold
+        PRODUCT_BUNDLE_IDENTIFIER: io.wangan.xvolume.daemon
+        # Required for notarization, and required of anything a hardened app
+        # launches. release.sh asserts it on every Mach-O in the bundle.
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS: "$(XVOLD_CODE_SIGN_ENTITLEMENTS)"
+        SKIP_INSTALL: YES
+
+  # ---- App-like daemon bundle (DriverKit restricted-entitlement wrapper) ----
+  # Apple TN3125 ("Inside Code Signing: Provisioning Profiles") and "Signing a
+  # daemon with a restricted entitlement": a standalone Mach-O tool cannot
+  # claim `com.apple.developer.driverkit.userclient-access` under enabled SIP
+  # because it has no bundle in which to embed `Contents/embedded.provisionprofile`.
+  # Wrapping `xvold` in an app-like bundle (`io.wangan.xvolume.daemon.app`
+  # with `Contents/MacOS/xvold` and `Contents/embedded.provisionprofile`) lets
+  # `amfid` validate the provisioning profile for `io.wangan.xvolume.daemon`
+  # while `SMAppService` addresses it via `BundleProgram`.
+  xVolumeDaemonBundle:
+    type: application
+    platform: macOS
+    sources:
+      - ../Sources/xvold
+    dependencies:
+      - package: xVolume
+        product: XVolumeCore
+      - package: xVolume
+        product: XVolumeDaemonKit
+    settings:
+      base:
+        PRODUCT_NAME: io.wangan.xvolume.daemon
+        EXECUTABLE_NAME: xvold
+        PRODUCT_BUNDLE_IDENTIFIER: io.wangan.xvolume.daemon
+        INFOPLIST_FILE: xvold/Info.plist
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS: "$(XVOLD_CODE_SIGN_ENTITLEMENTS)"
+        SKIP_INSTALL: YES
+
+  # ---- DriverKit extension: virtual SCSI HBA ----
+  # DriverKit isn't a first-class XcodeGen platform; express it as a macOS
+  # target whose SDK/product-type are overridden to DriverKit.
+  xVolumeDext:
+    type: driver-extension # com.apple.product-type.driver-extension
+    platform: macOS
+    sources:
+      - xVolumeDext
+      - path: Shared/xVolumeUserClientShared.h
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.wangan.xvolume.dext
+        INFOPLIST_FILE: xVolumeDext/Info.plist
+        CODE_SIGN_ENTITLEMENTS: xVolumeDext/xVolumeDext.entitlements
+        SDKROOT: driverkit
+        SUPPORTED_PLATFORMS: driverkit
+        DRIVERKIT_DEPLOYMENT_TARGET: "24.0"
+        # DriverKit dexts on Apple Silicon MUST be arm64e (the platform ABI the
+        # kernel's dext launcher grades against).
+        ARCHS: arm64e
+        ONLY_ACTIVE_ARCH: "NO"
+        PRODUCT_NAME: io.wangan.xvolume.dext
+        # iig compiles the .iig files; DriverKit + SCSIControllerDriverKit link.
+        OTHER_LDFLAGS: "-framework DriverKit -framework SCSIControllerDriverKit"
+
+  # ---- Dock tile plug-in ----
+  DockTilePlugin:
+    type: bundle
+    platform: macOS
+    sources:
+      - path: DockTilePlugin/Sources
+      - path: DockTilePlugin/DockIcon.png
+    settings:
+      base:
+        PRODUCT_NAME: "xVolume Dock"
+        PRODUCT_BUNDLE_IDENTIFIER: io.wangan.xvolume.docktile
+        INFOPLIST_FILE: DockTilePlugin/Info.plist
+        ENABLE_HARDENED_RUNTIME: YES
+        WRAPPER_EXTENSION: docktileplugin
+        SKIP_INSTALL: YES
+
+  # ---- FSKit extension: remote block-device file ----
+  # extensionkit-extension, not app-extension: FSKit modules are ExtensionKit
+  # extensions (EXAppExtensionAttributes / EXExtensionPointIdentifier in
+  # xVolumeFSExtension/Info.plist), and they must land in Contents/Extensions/,
+  # which is what the "Embed ExtensionKit Extensions" phase does.
+  xVolumeFSExtension:
+    type: extensionkit-extension
+    platform: macOS
+    sources:
+      - xVolumeFSExtension
+    dependencies:
+      - package: xVolume
+        product: XVolumeCore
+      # The volume's data path — LUNStore, BackingStore, DaemonStore — lives in
+      # the package rather than here so the test suite can reach it. What stays
+      # in this target is the part that conforms to FSKit.
+      - package: xVolume
+        product: XVolumeFS
+    settings:
+      base:
+        PRODUCT_NAME: xVolumeFSExtension
+        PRODUCT_BUNDLE_IDENTIFIER: io.wangan.xvolume.fsext
+        INFOPLIST_FILE: xVolumeFSExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: xVolumeFSExtension/xVolumeFSExtension.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+
+# Separate schemes because the two backends have incompatible signing needs.
+#
+# "xVolume" is what ships and what scripts/release.sh archives: app +
+# embedded FSKit extension, both signable with a plain Developer ID profile.
+#
+# "xVolumeDext" builds the DriverKit extension on its own.
+schemes:
+  xVolume:
+    build:
+      targets:
+        xVolumeApp: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
+
+  xVolumeDext:
+    build:
+      targets:
+        xVolumeDext: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+
+  xVolumeDaemonBundle:
+    build:
+      targets:
+        xVolumeDaemonBundle: all
+    run:
+      config: Debug
+    archive:
+      config: Release

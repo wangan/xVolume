@@ -1,0 +1,281 @@
+//
+//  xVolumeDext.iig
+//  DriverKit interface definition for the virtual xVolume SCSI HBA.
+//
+//  A *software* SCSI Parallel Interface controller: it matches on
+//  IOUserResources (no PCI/hardware provider) and presents targets/LUNs that
+//  the xvold daemon services over remote storage protocols. See
+//  docs/architecture.md for the single-segment throughput caveat that gates
+//  this backend.
+//
+//  Signatures match SCSIControllerDriverKit (DriverKit 27 SDK): the report/
+//  query methods use out-parameters and return kern_return_t.
+//
+
+#ifndef xVolumeDext_h
+#define xVolumeDext_h
+#define XVOLUME_DEXT_EPOCH_BRIDGE 1
+
+#include <DriverKit/IOService.iig>
+#include <DriverKit/IOTimerDispatchSource.iig>
+#include <SCSIControllerDriverKit/IOUserSCSIParallelInterfaceController.iig>
+
+class xVolumeDext: public IOUserSCSIParallelInterfaceController
+{
+public:
+    virtual bool init() override;
+    virtual void free() override;
+
+    virtual kern_return_t Start(IOService * provider) override;
+    virtual kern_return_t Stop(IOService * provider) override;
+
+    // Must be overridden explicitly: the SCSI family's base class provides its
+    // own NewUserClient and will not hand out ours, so IOServiceOpen fails with
+    // kIOReturnError (0xe00002bc) before any of our code runs.
+    virtual kern_return_t NewUserClient(uint32_t type,
+                                        IOUserClient ** userClient) override;
+
+    // Controller lifecycle.
+    virtual kern_return_t UserInitializeController() override;
+    virtual kern_return_t UserStartController() override;
+    virtual kern_return_t UserInitializeTargetForID(SCSITargetIdentifier targetID) override;
+
+    // Capability/identity reports (out-parameter style).
+    virtual kern_return_t UserReportInitiatorIdentifier(uint64_t * id) override;
+    virtual kern_return_t UserReportHighestSupportedDeviceID(uint64_t * id) override;
+    virtual kern_return_t UserReportMaximumTaskCount(uint32_t * count) override;
+    virtual kern_return_t UserReportHBAHighestLogicalUnitNumber(uint64_t * value) override;
+    virtual kern_return_t UserDoesHBAPerformDeviceManagement(bool * result) override;
+    virtual kern_return_t UserDoesHBAPerformAutoSense(bool * result) override;
+    // Also pure-virtual in the base: omitting any of these makes the framework
+    // fail Start() right after UserInitializeController().
+    virtual kern_return_t UserDoesHBASupportMultiPathing(bool * result) override;
+    virtual kern_return_t UserMapHBAData(uint32_t * uniqueTaskID) override;
+    virtual kern_return_t UserDoesHBASupportSCSIParallelFeature(
+        uint32_t theValue, bool * result) override;
+    // The framework asks for the DMA spec while starting the controller; it
+    // must agree with the constraints reported in UserInitializeController
+    // (maxTransferSize >= segmentCount * segmentByteCount).
+    virtual kern_return_t UserGetDMASpecification(
+        uint64_t * maxTransferSize,
+        uint32_t * alignment,
+        uint8_t * numAddressBits,
+        DMAOutputSegmentType * segmentType) override;
+
+    // The I/O path. On an override the OSAction parameter must NOT repeat the
+    // TYPE(ParallelTaskCompletion) annotation (the base already established
+    // it; repeating it makes iig assert).
+    virtual kern_return_t UserProcessParallelTask(
+        SCSIUserParallelTask parallelRequest,
+        uint32_t * response,
+        OSAction * completion) override;
+
+    // Bundled-task API. Both are pure-virtual in the base, so they MUST be
+    // overridden or the framework fails Start(). We deliberately return
+    // kIOReturnFailure from the map call, which is the documented way to opt
+    // out of bundled mode and keep the simpler UserProcessParallelTask path.
+    virtual kern_return_t UserMapBundledParallelTaskCommandAndResponseBuffers(
+        IOBufferMemoryDescriptor * parallelCommandIOMemoryDescriptor,
+        IOBufferMemoryDescriptor * parallelResponseIOMemoryDescriptor) override;
+    // Never invoked while we opt out above; must still exist. The OSAction
+    // parameter must NOT repeat the base's TYPE() annotation (iig asserts).
+    virtual void UserProcessBundledParallelTasks(
+        const uint16_t parallelRequestSlotIndices[kMaxBundledParallelTasks],
+        uint16_t parallelRequestSlotIndicesCount,
+        OSAction * completion) override;
+
+    // Task management (theT=target, theL=lun, theQ=tagged task id).
+    virtual kern_return_t UserAbortTaskRequest(
+        uint64_t theT, uint64_t theL, uint64_t theQ, uint32_t * response) override;
+    virtual kern_return_t UserAbortTaskSetRequest(
+        uint64_t theT, uint64_t theL, uint32_t * response) override;
+    virtual kern_return_t UserClearACARequest(
+        uint64_t theT, uint64_t theL, uint32_t * response) override;
+    virtual kern_return_t UserClearTaskSetRequest(
+        uint64_t theT, uint64_t theL, uint32_t * response) override;
+    virtual kern_return_t UserLogicalUnitResetRequest(
+        uint64_t theT, uint64_t theL, uint32_t * response) override;
+    virtual kern_return_t UserTargetResetRequest(
+        uint64_t theT, uint32_t * response) override;
+
+    // Called (on the dext queue) when the daemon posts a completion for an
+    // outstanding task; looks up the parked completion and finishes it.
+    virtual void CompleteTaskFromDaemon(
+        uint64_t taskTag, uint32_t scsiStatus, uint32_t dataLength) LOCALONLY;
+
+    // Legacy bring-up helper kept for vtable/source compatibility. Dynamic
+    // attach/detach uses SyncVirtualTargetState() on publishQueue, paired with
+    // explicit AuxiliaryQueue registration in Start().
+    virtual void PublishVirtualTarget() LOCALONLY;
+
+    // Converges Target 0's kernel lifetime (UserCreateTargetForID /
+    // UserDestroyTargetForID) on publishQueue to match SetLUNGeometry()'s
+    // desired generation. Requires AuxiliaryQueue to be registered via
+    // SetDispatchQueue in Start() before super::Start().
+    virtual void SyncVirtualTargetState() LOCALONLY;
+
+    // --- Bridge to the xvold daemon, driven by the user client. ----------
+    // All LOCALONLY: plain C++ calls from xVolumeUserClient, which lives in the
+    // same dext process and reaches us through its provider.
+
+    // Hands out the shared payload arena so the user client can vend it to the
+    // daemon via CopyClientMemoryForType.
+    virtual IOBufferMemoryDescriptor * CopyPayloadArena() LOCALONLY;
+
+    // False for an older SDK/runtime: control probes remain usable, but the
+    // deprecated descriptor API must never publish a real storage data path.
+    virtual bool SupportsSafeDataBuffers() LOCALONLY;
+
+    // Daemon publishes/retracts LUN geometry. Until published, the dext answers
+    // TEST UNIT READY / READ CAPACITY with NOT READY so the SCSI stack waits.
+    virtual void SetLUNGeometry(uint32_t blockSize, uint64_t blockCount) LOCALONLY;
+
+    // Allocates a fresh monotonic daemon session epoch so stale PublishLUN /
+    // UnpublishLUN calls cannot race past xVolumeUserClient::Stop().
+    virtual uint64_t BeginDaemonSessionEpoch() LOCALONLY;
+
+    // Epoch-gated SetLUNGeometry: returns false if `epoch` has already been
+    // retracted by Stop(), preventing phantom post-Stop LUN publication without
+    // holding a spinlock across DispatchAsync.
+    virtual bool SetLUNGeometryForEpoch(uint64_t epoch,
+                                        uint32_t blockSize,
+                                        uint64_t blockCount) LOCALONLY;
+
+    // Epoch-gated UnpublishLUN: retracts geometry immediately and schedules
+    // generation-bounded abort (preserving kSlotZombie quarantine while the
+    // shared arena remains mapped) + Target 0 destruction on publishQueue.
+    virtual void UnpublishLUNForEpoch(uint64_t epoch) LOCALONLY;
+
+    // Pure in-memory geometry retraction + epoch invalidation called
+    // synchronously from xVolumeUserClient::Stop() (no IPC or DispatchAsync).
+    virtual void RetractGeometryForEpoch(uint64_t epoch, bool unpublishLUN) LOCALONLY;
+
+    // Single-owner data-plane claim/release per controller instance (using
+    // monotonic non-zero tokens to avoid pointer-reuse ABA).
+    virtual uint64_t AllocateDataPlaneOwnerToken() LOCALONLY;
+    virtual bool ClaimDataPlaneOwner(uint64_t ownerToken) LOCALONLY;
+    virtual void ReleaseDataPlaneOwner(uint64_t ownerToken) LOCALONLY;
+
+    // Schedules full daemon disconnect teardown (aborting all parked/fetched
+    // tasks AND reclaiming quarantined kSlotZombie slots) on publishQueue once
+    // xVolumeUserClient's externalMethodQueue has drained, releasing `ownerToken`
+    // only AFTER publishQueue finishes so a newly connecting daemon cannot have
+    // its fresh tasks aborted by the prior client's lagging disconnect sweep.
+    virtual void ScheduleDaemonDisconnectWork(bool unpublishLUN) LOCALONLY;
+    virtual void ScheduleDaemonDisconnectWorkForOwner(bool unpublishLUN,
+                                                      uint64_t ownerToken) LOCALONLY;
+
+    // Retracts published geometry (if unpublishLUN is true) and drains all
+    // parked/fetched/zombie slots asynchronously off the Default queue so
+    // xVolumeUserClient::Stop never deadlocks ABBA with XNU's IOWorkLoop gate.
+    virtual void DisconnectDaemonSession(bool unpublishLUN) LOCALONLY;
+
+    // Fills `out` with kXVolumeStatsScalarCount counters. Readable while the
+    // device is wedged, when os_log cannot be relied on — see the selector's
+    // comment in xVolumeUserClientShared.h.
+    virtual void CopyStats(uint64_t * out, uint32_t count) LOCALONLY;
+
+    // Pops one queued task for the daemon. Returns false when idle.
+    virtual bool FetchPendingTask(uint64_t * taskTag,
+                                  uint32_t * slotIndex,
+                                  uint32_t * targetID,
+                                  uint32_t * lun,
+                                  uint32_t * direction,
+                                  uint32_t * transferLength,
+                                  uint64_t * cdbLow,
+                                  uint64_t * cdbHigh,
+                                  uint32_t * cdbLength) LOCALONLY;
+
+    // Fast check whether parkedRing currently holds any queued entries so idle
+    // FetchTaskBatch polls can return an 8-byte header without allocating 1,544 B.
+    virtual bool HasPendingTasks() LOCALONLY;
+
+    // Arms a one-shot AsyncCompletion notification on `client`/`action` when a
+    // SCSI task is parked while the daemon is idle. Returns true if armed, or
+    // false if tasks are already pending (caller fires AsyncCompletion immediately).
+    virtual bool ArmTaskNotification(IOUserClient * client,
+                                     OSAction * action) LOCALONLY;
+
+    // Disarms and aborts any pending task notification owned by `client` (called
+    // from xVolumeUserClient::Stop() so no dangling client/action reference survives).
+    virtual void DisarmTaskNotification(IOUserClient * client) LOCALONLY;
+
+    // Signals the armed daemon notification (if any) off the Default queue.
+    virtual void SignalTaskAvailableIfArmed() LOCALONLY;
+
+    // Pops up to maxItems queued tasks in strict FIFO order into outItems
+    // (an array of XVolumeFetchBatchItem). Returns number of items populated.
+    virtual uint32_t FetchPendingTaskBatch(void * outItems,
+                                           uint32_t maxItems) LOCALONLY;
+
+    // Fails and immediately frees slots popped by FetchPendingTaskBatch when
+    // xVolumeUserClient cannot serialize/return the batch to userspace (so the
+    // daemon never observed their slotIndex or taskTag).
+    virtual void AbortFetchedTaskBatch(const void * items,
+                                       uint32_t count) LOCALONLY;
+
+    // Queues one task for the daemon; false when no slot is free.
+    virtual bool ParkTaskForDaemon(SCSIUserParallelTask parallelRequest,
+                                   OSAction * completion,
+                                   uint32_t direction,
+                                   uint32_t transferLength,
+                                   IOBufferMemoryDescriptor * dataMD,
+                                   uint8_t * dataPtr,
+                                   uint64_t dataLen) LOCALONLY;
+
+    // Fails every parked task. MUST be called when the daemon disconnects:
+    // parked tasks have no other way to complete, and the SCSI stack waits on
+    // them forever, which wedges every mount on the device (and anything that
+    // walks mounted volumes, e.g. Finder or `df`).
+    virtual void AbortAllParkedTasks(const char * reason) LOCALONLY;
+
+    // Generation-bounded abort helper: aborts slots with targetGen <= maxTargetGen,
+    // reclaiming kSlotZombie slots only when `reclaimZombies` is true (daemon
+    // disconnect or controller stop; never while shared arena stays mapped).
+    virtual void AbortParkedTasksUpToGeneration(uint64_t maxTargetGen,
+                                                bool reclaimZombies,
+                                                const char * reason) LOCALONLY;
+
+    // Completes a single parked slot with a delivery failure.
+    virtual void FailParkedSlot(uint32_t index) LOCALONLY;
+
+    // Generation-pinned variant eliminating ABA races on slot reuse.
+    virtual bool FailParkedSlotWithGen(uint32_t index, uint64_t expectedGen) LOCALONLY;
+
+    // Event-driven watchdog timer handler (fires on watchdogQueue only while
+    // tasks are in flight; disarmed to 0 wakeups/sec when idle).
+    virtual void WatchdogTimerOccurred(OSAction * action,
+                                       uint64_t time) TYPE(IOTimerDispatchSource::TimerOccurred);
+
+    // Executes one watchdog sweep on watchdogQueue, re-arming the timer only
+    // while live or parking slots remain (Dekker-fenced against ParkTaskForDaemon).
+    virtual void RunWatchdogTick() LOCALONLY;
+
+    // Fast-path arms the watchdog timer when transitioning from idle to active.
+    virtual void ArmWatchdogIfNeeded() LOCALONLY;
+
+    // Fallback polling loop used only if IOTimerDispatchSource creation fails.
+    virtual void WatchdogLoop() LOCALONLY;
+
+    // Fails parked tasks matching a target (and LUN, when lun != ~0ull).
+    virtual uint32_t AbortParkedTasksFor(uint64_t targetID, uint64_t lun) LOCALONLY;
+
+    // Daemon reports a task result; copies read payload back and completes it.
+    virtual void CompleteTaskFromDaemonEx(uint64_t taskTag,
+                                          uint32_t scsiStatus,
+                                          uint32_t dataLength,
+                                          uint32_t senseLength) LOCALONLY;
+
+    // Completes a single task with an O(1) slotHint (~0u falls back to scan).
+    virtual void CompleteTaskWithSlotHint(uint64_t taskTag,
+                                          uint32_t slotHint,
+                                          uint32_t scsiStatus,
+                                          uint32_t dataLength,
+                                          uint32_t senseLength) LOCALONLY;
+
+    // Completes up to kXVolumeBatchMaxItems tasks from an XVolumeCompleteBatchItem array.
+    virtual void CompleteTaskBatchFromDaemon(const void * items,
+                                             uint32_t count) LOCALONLY;
+};
+
+#endif /* xVolumeDext_h */

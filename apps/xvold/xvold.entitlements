@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      Restricted DriverKit user-client access entitlement for the actual
+      IOServiceOpen caller (`xvold`). Grants permission to open ONLY
+      `io.wangan.xvolume.dext` (never wildcard).
+
+      IMPORTANT (Apple TN3125 & "Signing a daemon with a restricted entitlement"):
+      A standalone Mach-O CLI (`Contents/MacOS/xvold`) cannot claim a restricted
+      entitlement under enabled SIP because it has no bundle in which to embed
+      `Contents/embedded.provisionprofile`.
+      - Default FSKit builds leave `XVOLD_CODE_SIGN_ENTITLEMENTS` empty on
+        `Contents/MacOS/xvold` so `amfid` never rejects the daemon at launch.
+      - DriverKit builds wrap `xvold` inside the app-like daemon bundle
+        `Contents/Helpers/io.wangan.xvolume.daemon.app` (`xVolumeDaemonBundle`
+        target, `CFBundleIdentifier = io.wangan.xvolume.daemon`) with
+        `Contents/embedded.provisionprofile` authorizing
+        `com.apple.developer.driverkit.userclient-access = ["io.wangan.xvolume.dext"]`.
+    -->
+    <key>com.apple.developer.driverkit.userclient-access</key>
+    <array>
+        <string>io.wangan.xvolume.dext</string>
+    </array>
+</dict>
+</plist>

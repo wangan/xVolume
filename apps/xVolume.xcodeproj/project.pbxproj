@@ -1,0 +1,1278 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		051F2A820156BA2E0F0F7AC5 /* XVolumeCore in Frameworks */ = {isa = PBXBuildFile; productRef = F71651B997C1C1AEDFEE736E /* XVolumeCore */; };
+		09230484299EDC0F400280C6 /* DaemonClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 079C1B912CFBAEDE92C194A1 /* DaemonClient.swift */; };
+		0B9E422B00D0854F99F34237 /* LastPortal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57E95C242B03E26903B4C9C8 /* LastPortal.swift */; };
+		1092E11F56B3823FB2EA2E8B /* SetupCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 581ED9D53E1EA0527F296029 /* SetupCoordinator.swift */; };
+		13848FBC8A92D92AB08BCCC4 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 706446F51138A74CF68DB72A /* Localization.swift */; };
+		13C7A902BB7B43BBE5F212FA /* xvolume.icon in Resources */ = {isa = PBXBuildFile; fileRef = D74F948D40C2797721D75557 /* xvolume.icon */; };
+		1607975BB9B6EBCF0450D800 /* TargetsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 825F8864E2A7AAFF8DC31AF7 /* TargetsView.swift */; };
+		180038BC25BC43F6A2055C84 /* DiskImages2Attach.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97699EAD858B4C731FC6A5BB /* DiskImages2Attach.swift */; };
+		1A0903BAA83423BEF0593ED9 /* XVolumeDaemonKit in Frameworks */ = {isa = PBXBuildFile; productRef = F9A6067B82B167C6D9E428C5 /* XVolumeDaemonKit */; };
+		1BA21A43472DEB87EEC5DA4F /* MenuBarLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 176F3056B0C2DBA3832198FA /* MenuBarLabel.swift */; };
+		2720D11739B86ED27167E0A2 /* DockTilePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35F880A68B0CA6911E1CC100 /* DockTilePlugin.swift */; };
+		29D7CAE540618DB12C057E88 /* xVolumeDext.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A63E48761F9F4073435FF8F3 /* xVolumeDext.cpp */; };
+		2AD337B0E505DF08844EE70A /* XVolumeFS in Frameworks */ = {isa = PBXBuildFile; productRef = 9FEAC8442550DA3AA5ECB3C9 /* XVolumeFS */; };
+		2BCFD697AEE8E7076B8E5178 /* xVolumeDext.iig in Sources */ = {isa = PBXBuildFile; fileRef = 10A25DC17BBF96326AEF897C /* xVolumeDext.iig */; };
+		2EB13981033B1A07998BEA10 /* FSKitSettingsLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69F6A61D0B2EB9162904AF35 /* FSKitSettingsLink.swift */; };
+		31908E7BCA8D25292797F66E /* TargetImportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D010A4AB3E1F6C017F3AF42B /* TargetImportView.swift */; };
+		3EA00E6A7413FDF1FCA983A8 /* xVolumeUserClient.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 51B794BA98F64DD982BD575D /* xVolumeUserClient.cpp */; };
+		3FF0E169AE6FC0E83D6CFEAB /* SessionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F502E38A94372DD300C1073 /* SessionsView.swift */; };
+		3FF57378C3648BCBEF60D832 /* UninstallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0692B5DE8D04843D3EDD24CF /* UninstallView.swift */; };
+		422FEBF9A170109E43301D89 /* XVolumeCore in Frameworks */ = {isa = PBXBuildFile; productRef = EF659C04729656B16FA585F7 /* XVolumeCore */; };
+		4258A470ACC1F04E492CF8EE /* InterfacePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 073ABF6B882AC63D50A6F608 /* InterfacePicker.swift */; };
+		4268CADFFA80EC1CD9BC8DA4 /* FSKitSteps.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF044A39A8C299D34EABAF9D /* FSKitSteps.swift */; };
+		458F94154BE1419AAE81A7D9 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BB82665568050AB24DAE131 /* main.swift */; };
+		499A72B9060ECD0E5E8223CC /* XVolumeDaemonKit in Frameworks */ = {isa = PBXBuildFile; productRef = 28E487010791D1DD2709067F /* XVolumeDaemonKit */; };
+		52AE5CF6CE494E25B3BFF19F /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70105758E07A9E248E3BF3E2 /* DesignSystem.swift */; };
+		64ACA7EE0E46B864E97C3CD2 /* InstallLocation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AF83EE4D8D4A018B9475787 /* InstallLocation.swift */; };
+		669C2452B6E79D60D961024A /* DiscoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03D83C4652F0FA58E96409D1 /* DiscoveryView.swift */; };
+		6D1BB1AE70EC1579D87D7479 /* XVolumeCore in Frameworks */ = {isa = PBXBuildFile; productRef = 2C90B64FA95E50D3DE10CF4D /* XVolumeCore */; };
+		6E36DDF275A5C2722550C3A9 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE9D5150824F60062880485F /* AppDelegate.swift */; };
+		6F95C36BEC397CFE2F20546E /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BB82665568050AB24DAE131 /* main.swift */; };
+		71646F0467CA0F4A15C2C867 /* xVolumeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B2621A39B90A85E7FD9154E /* xVolumeApp.swift */; };
+		7575DD854C8F7BD206C318C7 /* FSKitEnablement.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD830FDAEF53101F8BD51D31 /* FSKitEnablement.swift */; };
+		780B51127D65B12F8F75F3CA /* XVolumeCore in Frameworks */ = {isa = PBXBuildFile; productRef = E8556CD03E75CCDF080E605B /* XVolumeCore */; };
+		7C9A62E8600089287CE516E2 /* SetupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44DF71C283C8C06E26230082 /* SetupView.swift */; };
+		7F5A7475627E23B09A232986 /* FSKitSettingsLinkCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2C0C9D3BFABBA14A6103E98 /* FSKitSettingsLinkCheck.swift */; };
+		87E6E825036FE39796D7E3E0 /* DriverKitStep.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D08EC8D7BF651E5CB9495F2 /* DriverKitStep.swift */; };
+		883A6B694C0251C07D2D4AA2 /* FSKitDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC9A8A3FD13533D5398C3420 /* FSKitDiagnostics.swift */; };
+		8CC7A50F93826673A4F3D338 /* Uninstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30731F6E89931225112161FB /* Uninstaller.swift */; };
+		918B2DFA6A73784F43CAA3F5 /* FSKitRegistrationAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = C232639DEBE3C4F0E872B96B /* FSKitRegistrationAudit.swift */; };
+		91FE2088C687CDE3667F6333 /* xVolumeBootstrap.iig in Sources */ = {isa = PBXBuildFile; fileRef = 44CDBD39EB3E482374101748 /* xVolumeBootstrap.iig */; };
+		98A15A8A18F5A4F20271022F /* xVolumeFSExtension.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = DE738880270A341BE2BDC6C7 /* xVolumeFSExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		99A6CB6402A86814E89660A0 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 9CBA4548044AEDD52B4FC7D2 /* Localizable.strings */; };
+		9C7567DB55142EDA655D3DE3 /* DockTilePlugin.bundle in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = 0945970B6D63E9E492CB39FD /* DockTilePlugin.bundle */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		9CE8CF3FFD70B5A87023527C /* xVolumeBootstrap.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 13DDFF30073B7BC72360A497 /* xVolumeBootstrap.cpp */; };
+		A26AD78AF98818FFA0D833E8 /* NetworkInterfaceNames.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE882ACDB37EF858D97C5E35 /* NetworkInterfaceNames.swift */; };
+		A54B0292289C1DE63C9B8D35 /* io.wangan.xvolume.daemon.plist in CopyFiles */ = {isa = PBXBuildFile; fileRef = 31506BF8621C302CF10C6205 /* io.wangan.xvolume.daemon.plist */; };
+		A5A9BF37E265FDA977A8D946 /* xVolumeFSExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A245862C9E88CB661E5316D /* xVolumeFSExtension.swift */; };
+		BA0477DBA4C98B7B3576BFC9 /* DaemonController.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBE577EA2E130DD5FE16BDA3 /* DaemonController.swift */; };
+		BD21F056D14A888E796B1D25 /* xVolumeUserClient.iig in Sources */ = {isa = PBXBuildFile; fileRef = 4B429AD2F1DC00F807296E51 /* xVolumeUserClient.iig */; };
+		C02A1419E4654E175A1A1A13 /* MenuBarContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68A3F536BB9FA214A86BFA7F /* MenuBarContent.swift */; };
+		D12A1802450A888E403CD16B /* UpdateController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6190AED968374E8B469814A /* UpdateController.swift */; };
+		D4F31508F5B71903F7B1AC6F /* LoginItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75D380FB23D26C0C3CB55EFB /* LoginItem.swift */; };
+		DC18655FCD0AC6CFC81A2F9B /* AttachmentManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 838FF0595EBEEEFFCED1FCB9 /* AttachmentManager.swift */; };
+		E1D8B08CB27B5AFADC079E27 /* SetupStep.swift in Sources */ = {isa = PBXBuildFile; fileRef = F23EF08358328CFAA246E6FD /* SetupStep.swift */; };
+		EA60CBCD521B159CFF3437E0 /* SidebarRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFBF4FB3AEDCE4ABC6C2FF1B /* SidebarRow.swift */; };
+		EDC1F66D6D82AA96DC29E354 /* DockIcon.png in Resources */ = {isa = PBXBuildFile; fileRef = 6E5C7447F7D951EF0022B6A6 /* DockIcon.png */; };
+		EDE628DEFDC844C1CB8A4BBD /* AutoAttacher.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4E3C34F278C70DB4BF697BA /* AutoAttacher.swift */; };
+		EF0D1051EBE24459A77651C6 /* xvold in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = FF8E5A437FDC24958CE7CD31 /* xvold */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		EF1D01BE484596C586B2AB0D /* ExtensionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1003F2F174152FD5B283462 /* ExtensionController.swift */; };
+		F137C53F009E0FA01399B467 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 9AC6F0FF91A77E1DE955CCA0 /* Sparkle */; };
+		F1BA9D9EC503F488EA668C99 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 264E4B312E4B1A715EAA9B99 /* AppModel.swift */; };
+		F9484959CD220E7CDD540BFD /* OtherCopies.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AE570641951F675357952E3 /* OtherCopies.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		2E952171EFB7227B1BB3DB0C /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1C9C32CE44C1A11F28D5B4F4 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 19CB0438A90497F6ECDFA5CE;
+			remoteInfo = DockTilePlugin;
+		};
+		AD801152D031CB58D53F8BE6 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1C9C32CE44C1A11F28D5B4F4 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 16E4089F61CBEC74FE5CD6C1;
+			remoteInfo = xVolumeFSExtension;
+		};
+		F02DC09ED5585B057E79AAF9 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1C9C32CE44C1A11F28D5B4F4 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 99B7205D37783CFC4595C57C;
+			remoteInfo = xvold;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		6BE5B597D3FB55E001E4FC5C /* Embed Dependencies */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				9C7567DB55142EDA655D3DE3 /* DockTilePlugin.bundle in Embed Dependencies */,
+			);
+			name = "Embed Dependencies";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AD3189C60EB96285954C7C2F /* Embed ExtensionKit Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(EXTENSIONS_FOLDER_PATH)";
+			dstSubfolderSpec = 16;
+			files = (
+				98A15A8A18F5A4F20271022F /* xVolumeFSExtension.appex in Embed ExtensionKit Extensions */,
+			);
+			name = "Embed ExtensionKit Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EAF9073C5EA3467869B9E8B5 /* Embed Dependencies */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 6;
+			files = (
+				EF0D1051EBE24459A77651C6 /* xvold in Embed Dependencies */,
+			);
+			name = "Embed Dependencies";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F7554E63DE3C7A37DC910DB7 /* CopyFiles */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/Library/LaunchDaemons;
+			dstSubfolderSpec = 1;
+			files = (
+				A54B0292289C1DE63C9B8D35 /* io.wangan.xvolume.daemon.plist in CopyFiles */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		03D83C4652F0FA58E96409D1 /* DiscoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoveryView.swift; sourceTree = "<group>"; };
+		0692B5DE8D04843D3EDD24CF /* UninstallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UninstallView.swift; sourceTree = "<group>"; };
+		073ABF6B882AC63D50A6F608 /* InterfacePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InterfacePicker.swift; sourceTree = "<group>"; };
+		079C1B912CFBAEDE92C194A1 /* DaemonClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonClient.swift; sourceTree = "<group>"; };
+		0945970B6D63E9E492CB39FD /* DockTilePlugin.bundle */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = DockTilePlugin.bundle; sourceTree = BUILT_PRODUCTS_DIR; };
+		10A25DC17BBF96326AEF897C /* xVolumeDext.iig */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.iig; path = xVolumeDext.iig; sourceTree = "<group>"; };
+		13DDFF30073B7BC72360A497 /* xVolumeBootstrap.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = xVolumeBootstrap.cpp; sourceTree = "<group>"; };
+		176F3056B0C2DBA3832198FA /* MenuBarLabel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarLabel.swift; sourceTree = "<group>"; };
+		264E4B312E4B1A715EAA9B99 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		2E25575F8C02D15E1590C9E5 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		2E7745143374A6122EA4B43F /* xVolumeDext.dext */ = {isa = PBXFileReference; explicitFileType = "wrapper.driver-extension"; includeInIndex = 0; path = xVolumeDext.dext; sourceTree = BUILT_PRODUCTS_DIR; };
+		30731F6E89931225112161FB /* Uninstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Uninstaller.swift; sourceTree = "<group>"; };
+		31506BF8621C302CF10C6205 /* io.wangan.xvolume.daemon.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = io.wangan.xvolume.daemon.plist; sourceTree = "<group>"; };
+		326C4F6C78C0E2A3F132F5FA /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		35F880A68B0CA6911E1CC100 /* DockTilePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockTilePlugin.swift; sourceTree = "<group>"; };
+		3AF83EE4D8D4A018B9475787 /* InstallLocation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstallLocation.swift; sourceTree = "<group>"; };
+		3F502E38A94372DD300C1073 /* SessionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionsView.swift; sourceTree = "<group>"; };
+		444480BB358816281E466993 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		44CDBD39EB3E482374101748 /* xVolumeBootstrap.iig */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.iig; path = xVolumeBootstrap.iig; sourceTree = "<group>"; };
+		44DF71C283C8C06E26230082 /* SetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupView.swift; sourceTree = "<group>"; };
+		4607AAD7B24AF750B876CBD9 /* xVolumeDext.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = xVolumeDext.entitlements; sourceTree = "<group>"; };
+		4B429AD2F1DC00F807296E51 /* xVolumeUserClient.iig */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.iig; path = xVolumeUserClient.iig; sourceTree = "<group>"; };
+		51B794BA98F64DD982BD575D /* xVolumeUserClient.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = xVolumeUserClient.cpp; sourceTree = "<group>"; };
+		57E95C242B03E26903B4C9C8 /* LastPortal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LastPortal.swift; sourceTree = "<group>"; };
+		581ED9D53E1EA0527F296029 /* SetupCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupCoordinator.swift; sourceTree = "<group>"; };
+		59D2350E8861B0A4212C085B /* xVolumeFSExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = xVolumeFSExtension.entitlements; sourceTree = "<group>"; };
+		5A245862C9E88CB661E5316D /* xVolumeFSExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = xVolumeFSExtension.swift; sourceTree = "<group>"; };
+		68A3F536BB9FA214A86BFA7F /* MenuBarContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarContent.swift; sourceTree = "<group>"; };
+		69F6A61D0B2EB9162904AF35 /* FSKitSettingsLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FSKitSettingsLink.swift; sourceTree = "<group>"; };
+		6E5C7447F7D951EF0022B6A6 /* DockIcon.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = DockIcon.png; sourceTree = "<group>"; };
+		70105758E07A9E248E3BF3E2 /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
+		706446F51138A74CF68DB72A /* Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization.swift; sourceTree = "<group>"; };
+		73D7A1264B8C4A278B9425B2 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		75D380FB23D26C0C3CB55EFB /* LoginItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginItem.swift; sourceTree = "<group>"; };
+		7AE570641951F675357952E3 /* OtherCopies.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OtherCopies.swift; sourceTree = "<group>"; };
+		7BB82665568050AB24DAE131 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		7D08EC8D7BF651E5CB9495F2 /* DriverKitStep.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriverKitStep.swift; sourceTree = "<group>"; };
+		825F8864E2A7AAFF8DC31AF7 /* TargetsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TargetsView.swift; sourceTree = "<group>"; };
+		838FF0595EBEEEFFCED1FCB9 /* AttachmentManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentManager.swift; sourceTree = "<group>"; };
+		8AAA2372D125435AB76D8F33 /* xVolumeDaemonBundle.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = xVolumeDaemonBundle.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		97699EAD858B4C731FC6A5BB /* DiskImages2Attach.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiskImages2Attach.swift; sourceTree = "<group>"; };
+		9B2621A39B90A85E7FD9154E /* xVolumeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = xVolumeApp.swift; sourceTree = "<group>"; };
+		A5263DA08FF5805765FD3DDA /* xVolume */ = {isa = PBXFileReference; lastKnownFileType = folder; name = xVolume; path = ..; sourceTree = SOURCE_ROOT; };
+		A63E48761F9F4073435FF8F3 /* xVolumeDext.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = xVolumeDext.cpp; sourceTree = "<group>"; };
+		AAEBA161379AC39C53A59B83 /* xVolumeApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = xVolumeApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AE9D5150824F60062880485F /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		AF044A39A8C299D34EABAF9D /* FSKitSteps.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FSKitSteps.swift; sourceTree = "<group>"; };
+		B1003F2F174152FD5B283462 /* ExtensionController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtensionController.swift; sourceTree = "<group>"; };
+		B6190AED968374E8B469814A /* UpdateController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateController.swift; sourceTree = "<group>"; };
+		C232639DEBE3C4F0E872B96B /* FSKitRegistrationAudit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FSKitRegistrationAudit.swift; sourceTree = "<group>"; };
+		C81E103BCF29BAF717BB1EDC /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		D010A4AB3E1F6C017F3AF42B /* TargetImportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TargetImportView.swift; sourceTree = "<group>"; };
+		D2C0C9D3BFABBA14A6103E98 /* FSKitSettingsLinkCheck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FSKitSettingsLinkCheck.swift; sourceTree = "<group>"; };
+		D4560E9215862E4281A17720 /* TaskDataBufferLifetime.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TaskDataBufferLifetime.h; sourceTree = "<group>"; };
+		D74F948D40C2797721D75557 /* xvolume.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = xvolume.icon; sourceTree = "<group>"; };
+		DE738880270A341BE2BDC6C7 /* xVolumeFSExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.extensionkit-extension"; includeInIndex = 0; path = xVolumeFSExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		DF87A8F3802A34542F34060E /* xVolumeUserClientShared.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = xVolumeUserClientShared.h; sourceTree = "<group>"; };
+		E400437A60359B769B0817B3 /* xVolumeApp.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = xVolumeApp.entitlements; sourceTree = "<group>"; };
+		E4E3C34F278C70DB4BF697BA /* AutoAttacher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoAttacher.swift; sourceTree = "<group>"; };
+		EC9A8A3FD13533D5398C3420 /* FSKitDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FSKitDiagnostics.swift; sourceTree = "<group>"; };
+		F23EF08358328CFAA246E6FD /* SetupStep.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupStep.swift; sourceTree = "<group>"; };
+		FBE577EA2E130DD5FE16BDA3 /* DaemonController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonController.swift; sourceTree = "<group>"; };
+		FD830FDAEF53101F8BD51D31 /* FSKitEnablement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FSKitEnablement.swift; sourceTree = "<group>"; };
+		FE882ACDB37EF858D97C5E35 /* NetworkInterfaceNames.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkInterfaceNames.swift; sourceTree = "<group>"; };
+		FF8E5A437FDC24958CE7CD31 /* xvold */ = {isa = PBXFileReference; includeInIndex = 0; path = xvold; sourceTree = BUILT_PRODUCTS_DIR; };
+		FFBF4FB3AEDCE4ABC6C2FF1B /* SidebarRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarRow.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		4BB59ACFF0B69E447692A617 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				422FEBF9A170109E43301D89 /* XVolumeCore in Frameworks */,
+				1A0903BAA83423BEF0593ED9 /* XVolumeDaemonKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		90783D08D4A576752A36B98B /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6D1BB1AE70EC1579D87D7479 /* XVolumeCore in Frameworks */,
+				499A72B9060ECD0E5E8223CC /* XVolumeDaemonKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B2B6020D56843F6534FBD408 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				051F2A820156BA2E0F0F7AC5 /* XVolumeCore in Frameworks */,
+				2AD337B0E505DF08844EE70A /* XVolumeFS in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EEB0942CC303FC09C5942F09 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				780B51127D65B12F8F75F3CA /* XVolumeCore in Frameworks */,
+				F137C53F009E0FA01399B467 /* Sparkle in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		0C21069E313768C6A2F7B91E /* Client */ = {
+			isa = PBXGroup;
+			children = (
+				264E4B312E4B1A715EAA9B99 /* AppModel.swift */,
+				838FF0595EBEEEFFCED1FCB9 /* AttachmentManager.swift */,
+				E4E3C34F278C70DB4BF697BA /* AutoAttacher.swift */,
+				079C1B912CFBAEDE92C194A1 /* DaemonClient.swift */,
+				97699EAD858B4C731FC6A5BB /* DiskImages2Attach.swift */,
+				57E95C242B03E26903B4C9C8 /* LastPortal.swift */,
+				75D380FB23D26C0C3CB55EFB /* LoginItem.swift */,
+				FE882ACDB37EF858D97C5E35 /* NetworkInterfaceNames.swift */,
+				B6190AED968374E8B469814A /* UpdateController.swift */,
+			);
+			path = Client;
+			sourceTree = "<group>";
+		};
+		0CA17C51EE1F8B029F0681D1 /* xVolumeApp */ = {
+			isa = PBXGroup;
+			children = (
+				AE9D5150824F60062880485F /* AppDelegate.swift */,
+				B1003F2F174152FD5B283462 /* ExtensionController.swift */,
+				EC9A8A3FD13533D5398C3420 /* FSKitDiagnostics.swift */,
+				326C4F6C78C0E2A3F132F5FA /* Info.plist */,
+				D74F948D40C2797721D75557 /* xvolume.icon */,
+				E400437A60359B769B0817B3 /* xVolumeApp.entitlements */,
+				9B2621A39B90A85E7FD9154E /* xVolumeApp.swift */,
+				0C21069E313768C6A2F7B91E /* Client */,
+				6A21C78DCD879140E528C137 /* LaunchDaemons */,
+				785A4E152DFAB0CCF1A0E455 /* Menu */,
+				695D32D9108B7EF92CD23F05 /* Resources */,
+				8AFC096A139520504EC3B61E /* Setup */,
+				6BE2FE66DF71E11A7145D859 /* UI */,
+				EC5F7EB73A828E78C0B94A63 /* Windows */,
+			);
+			path = xVolumeApp;
+			sourceTree = "<group>";
+		};
+		132AB81A7A3CB454AD956B87 /* xVolume */ = {
+			isa = PBXGroup;
+			children = (
+				8D62B2C24F5AF43CBA346B5F /* Sources */,
+			);
+			name = xVolume;
+			path = ..;
+			sourceTree = "<group>";
+		};
+		163FF6B54A47F7EC9F93838D /* xVolumeFSExtension */ = {
+			isa = PBXGroup;
+			children = (
+				C81E103BCF29BAF717BB1EDC /* Info.plist */,
+				59D2350E8861B0A4212C085B /* xVolumeFSExtension.entitlements */,
+				5A245862C9E88CB661E5316D /* xVolumeFSExtension.swift */,
+			);
+			path = xVolumeFSExtension;
+			sourceTree = "<group>";
+		};
+		1C06576C56E9602D53205F44 /* xVolumeDext */ = {
+			isa = PBXGroup;
+			children = (
+				2E25575F8C02D15E1590C9E5 /* Info.plist */,
+				D4560E9215862E4281A17720 /* TaskDataBufferLifetime.h */,
+				13DDFF30073B7BC72360A497 /* xVolumeBootstrap.cpp */,
+				44CDBD39EB3E482374101748 /* xVolumeBootstrap.iig */,
+				A63E48761F9F4073435FF8F3 /* xVolumeDext.cpp */,
+				4607AAD7B24AF750B876CBD9 /* xVolumeDext.entitlements */,
+				10A25DC17BBF96326AEF897C /* xVolumeDext.iig */,
+				51B794BA98F64DD982BD575D /* xVolumeUserClient.cpp */,
+				4B429AD2F1DC00F807296E51 /* xVolumeUserClient.iig */,
+			);
+			path = xVolumeDext;
+			sourceTree = "<group>";
+		};
+		33BF12C37C9D55A11B9E0F8F /* xvold */ = {
+			isa = PBXGroup;
+			children = (
+				7BB82665568050AB24DAE131 /* main.swift */,
+			);
+			path = xvold;
+			sourceTree = "<group>";
+		};
+		38F9F2DBD1663A2827BA5BF5 = {
+			isa = PBXGroup;
+			children = (
+				D105F3BAE03ADA77835853C9 /* DockTilePlugin */,
+				7CC2B50AF89061834B2D5F17 /* Packages */,
+				45E4413A51A7211F7F4C6820 /* Shared */,
+				132AB81A7A3CB454AD956B87 /* xVolume */,
+				0CA17C51EE1F8B029F0681D1 /* xVolumeApp */,
+				1C06576C56E9602D53205F44 /* xVolumeDext */,
+				163FF6B54A47F7EC9F93838D /* xVolumeFSExtension */,
+				7877FD338EB9017C8FE6D12E /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		45E4413A51A7211F7F4C6820 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				DF87A8F3802A34542F34060E /* xVolumeUserClientShared.h */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		695D32D9108B7EF92CD23F05 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				9CBA4548044AEDD52B4FC7D2 /* Localizable.strings */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		6A21C78DCD879140E528C137 /* LaunchDaemons */ = {
+			isa = PBXGroup;
+			children = (
+				31506BF8621C302CF10C6205 /* io.wangan.xvolume.daemon.plist */,
+			);
+			path = LaunchDaemons;
+			sourceTree = "<group>";
+		};
+		6BE2FE66DF71E11A7145D859 /* UI */ = {
+			isa = PBXGroup;
+			children = (
+				70105758E07A9E248E3BF3E2 /* DesignSystem.swift */,
+				706446F51138A74CF68DB72A /* Localization.swift */,
+			);
+			path = UI;
+			sourceTree = "<group>";
+		};
+		785A4E152DFAB0CCF1A0E455 /* Menu */ = {
+			isa = PBXGroup;
+			children = (
+				68A3F536BB9FA214A86BFA7F /* MenuBarContent.swift */,
+				176F3056B0C2DBA3832198FA /* MenuBarLabel.swift */,
+			);
+			path = Menu;
+			sourceTree = "<group>";
+		};
+		7877FD338EB9017C8FE6D12E /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				0945970B6D63E9E492CB39FD /* DockTilePlugin.bundle */,
+				FF8E5A437FDC24958CE7CD31 /* xvold */,
+				AAEBA161379AC39C53A59B83 /* xVolumeApp.app */,
+				8AAA2372D125435AB76D8F33 /* xVolumeDaemonBundle.app */,
+				2E7745143374A6122EA4B43F /* xVolumeDext.dext */,
+				DE738880270A341BE2BDC6C7 /* xVolumeFSExtension.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		7CC2B50AF89061834B2D5F17 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				A5263DA08FF5805765FD3DDA /* xVolume */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+		8AFC096A139520504EC3B61E /* Setup */ = {
+			isa = PBXGroup;
+			children = (
+				FBE577EA2E130DD5FE16BDA3 /* DaemonController.swift */,
+				7D08EC8D7BF651E5CB9495F2 /* DriverKitStep.swift */,
+				FD830FDAEF53101F8BD51D31 /* FSKitEnablement.swift */,
+				C232639DEBE3C4F0E872B96B /* FSKitRegistrationAudit.swift */,
+				69F6A61D0B2EB9162904AF35 /* FSKitSettingsLink.swift */,
+				D2C0C9D3BFABBA14A6103E98 /* FSKitSettingsLinkCheck.swift */,
+				AF044A39A8C299D34EABAF9D /* FSKitSteps.swift */,
+				3AF83EE4D8D4A018B9475787 /* InstallLocation.swift */,
+				7AE570641951F675357952E3 /* OtherCopies.swift */,
+				581ED9D53E1EA0527F296029 /* SetupCoordinator.swift */,
+				F23EF08358328CFAA246E6FD /* SetupStep.swift */,
+				44DF71C283C8C06E26230082 /* SetupView.swift */,
+				30731F6E89931225112161FB /* Uninstaller.swift */,
+			);
+			path = Setup;
+			sourceTree = "<group>";
+		};
+		8D62B2C24F5AF43CBA346B5F /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				33BF12C37C9D55A11B9E0F8F /* xvold */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		92987E82F5CFB5874E8DAF3E /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				35F880A68B0CA6911E1CC100 /* DockTilePlugin.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		D105F3BAE03ADA77835853C9 /* DockTilePlugin */ = {
+			isa = PBXGroup;
+			children = (
+				6E5C7447F7D951EF0022B6A6 /* DockIcon.png */,
+				92987E82F5CFB5874E8DAF3E /* Sources */,
+			);
+			path = DockTilePlugin;
+			sourceTree = "<group>";
+		};
+		EC5F7EB73A828E78C0B94A63 /* Windows */ = {
+			isa = PBXGroup;
+			children = (
+				03D83C4652F0FA58E96409D1 /* DiscoveryView.swift */,
+				073ABF6B882AC63D50A6F608 /* InterfacePicker.swift */,
+				3F502E38A94372DD300C1073 /* SessionsView.swift */,
+				FFBF4FB3AEDCE4ABC6C2FF1B /* SidebarRow.swift */,
+				D010A4AB3E1F6C017F3AF42B /* TargetImportView.swift */,
+				825F8864E2A7AAFF8DC31AF7 /* TargetsView.swift */,
+				0692B5DE8D04843D3EDD24CF /* UninstallView.swift */,
+			);
+			path = Windows;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		16E4089F61CBEC74FE5CD6C1 /* xVolumeFSExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4CFA29ACD738676375561AEF /* Build configuration list for PBXNativeTarget "xVolumeFSExtension" */;
+			buildPhases = (
+				1E9863BE249EFE50A36BB2CF /* Sources */,
+				B2B6020D56843F6534FBD408 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = xVolumeFSExtension;
+			packageProductDependencies = (
+				F71651B997C1C1AEDFEE736E /* XVolumeCore */,
+				9FEAC8442550DA3AA5ECB3C9 /* XVolumeFS */,
+			);
+			productName = xVolumeFSExtension;
+			productReference = DE738880270A341BE2BDC6C7 /* xVolumeFSExtension.appex */;
+			productType = "com.apple.product-type.extensionkit-extension";
+		};
+		19CB0438A90497F6ECDFA5CE /* DockTilePlugin */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 053E72403646F5A36AA12937 /* Build configuration list for PBXNativeTarget "DockTilePlugin" */;
+			buildPhases = (
+				C8C376AFA0E304AF0950AC56 /* Sources */,
+				593D29118DC7BA7D36F6ACEB /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DockTilePlugin;
+			packageProductDependencies = (
+			);
+			productName = DockTilePlugin;
+			productReference = 0945970B6D63E9E492CB39FD /* DockTilePlugin.bundle */;
+			productType = "com.apple.product-type.bundle";
+		};
+		376FE45485D6C0F98E450A67 /* xVolumeApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 32D6205F32CAB359A81446C5 /* Build configuration list for PBXNativeTarget "xVolumeApp" */;
+			buildPhases = (
+				4C76481BD41EC3BB0D107842 /* Sources */,
+				D964431BC2DEEA50540C9042 /* Resources */,
+				F7554E63DE3C7A37DC910DB7 /* CopyFiles */,
+				EEB0942CC303FC09C5942F09 /* Frameworks */,
+				AD3189C60EB96285954C7C2F /* Embed ExtensionKit Extensions */,
+				6BE5B597D3FB55E001E4FC5C /* Embed Dependencies */,
+				EAF9073C5EA3467869B9E8B5 /* Embed Dependencies */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				51053721BE7EAC0376983F7F /* PBXTargetDependency */,
+				02F425D3C0C7F3EF23404102 /* PBXTargetDependency */,
+				A476A0096599FBABF2BBEADE /* PBXTargetDependency */,
+			);
+			name = xVolumeApp;
+			packageProductDependencies = (
+				E8556CD03E75CCDF080E605B /* XVolumeCore */,
+				9AC6F0FF91A77E1DE955CCA0 /* Sparkle */,
+			);
+			productName = xVolumeApp;
+			productReference = AAEBA161379AC39C53A59B83 /* xVolumeApp.app */;
+			productType = "com.apple.product-type.application";
+		};
+		98FCE5BF107EB631A76834AA /* xVolumeDext */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A600ADBE46FF1AAEF6396612 /* Build configuration list for PBXNativeTarget "xVolumeDext" */;
+			buildPhases = (
+				B27451B009ACACAF00D7488B /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = xVolumeDext;
+			packageProductDependencies = (
+			);
+			productName = xVolumeDext;
+			productReference = 2E7745143374A6122EA4B43F /* xVolumeDext.dext */;
+			productType = "com.apple.product-type.driver-extension";
+		};
+		99B7205D37783CFC4595C57C /* xvold */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F8A9FFDD560D4BECB721C2D8 /* Build configuration list for PBXNativeTarget "xvold" */;
+			buildPhases = (
+				9F6A977D3EAB69EE4C402A87 /* Sources */,
+				4BB59ACFF0B69E447692A617 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = xvold;
+			packageProductDependencies = (
+				EF659C04729656B16FA585F7 /* XVolumeCore */,
+				F9A6067B82B167C6D9E428C5 /* XVolumeDaemonKit */,
+			);
+			productName = xvold;
+			productReference = FF8E5A437FDC24958CE7CD31 /* xvold */;
+			productType = "com.apple.product-type.tool";
+		};
+		D9E78D0E3C5CDBDECB5647AA /* xVolumeDaemonBundle */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CB2BD7236B6F59E02E46DDFE /* Build configuration list for PBXNativeTarget "xVolumeDaemonBundle" */;
+			buildPhases = (
+				5B899C5A26008A5C941A2A6B /* Sources */,
+				90783D08D4A576752A36B98B /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = xVolumeDaemonBundle;
+			packageProductDependencies = (
+				2C90B64FA95E50D3DE10CF4D /* XVolumeCore */,
+				28E487010791D1DD2709067F /* XVolumeDaemonKit */,
+			);
+			productName = xVolumeDaemonBundle;
+			productReference = 8AAA2372D125435AB76D8F33 /* xVolumeDaemonBundle.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		1C9C32CE44C1A11F28D5B4F4 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					16E4089F61CBEC74FE5CD6C1 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					19CB0438A90497F6ECDFA5CE = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					376FE45485D6C0F98E450A67 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					98FCE5BF107EB631A76834AA = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					99B7205D37783CFC4595C57C = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					D9E78D0E3C5CDBDECB5647AA = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = EA0B907CED4CCBB6EB97D795 /* Build configuration list for PBXProject "xVolume" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+				"zh-Hans",
+			);
+			mainGroup = 38F9F2DBD1663A2827BA5BF5;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				C0322499D97CC3DC1508BF97 /* XCRemoteSwiftPackageReference "Sparkle" */,
+				9EBA0D2CAF4EC31D1E5E2038 /* XCLocalSwiftPackageReference ".." */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 7877FD338EB9017C8FE6D12E /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				376FE45485D6C0F98E450A67 /* xVolumeApp */,
+				99B7205D37783CFC4595C57C /* xvold */,
+				D9E78D0E3C5CDBDECB5647AA /* xVolumeDaemonBundle */,
+				98FCE5BF107EB631A76834AA /* xVolumeDext */,
+				19CB0438A90497F6ECDFA5CE /* DockTilePlugin */,
+				16E4089F61CBEC74FE5CD6C1 /* xVolumeFSExtension */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		593D29118DC7BA7D36F6ACEB /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EDC1F66D6D82AA96DC29E354 /* DockIcon.png in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D964431BC2DEEA50540C9042 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				99A6CB6402A86814E89660A0 /* Localizable.strings in Resources */,
+				13C7A902BB7B43BBE5F212FA /* xvolume.icon in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		1E9863BE249EFE50A36BB2CF /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A5A9BF37E265FDA977A8D946 /* xVolumeFSExtension.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4C76481BD41EC3BB0D107842 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6E36DDF275A5C2722550C3A9 /* AppDelegate.swift in Sources */,
+				F1BA9D9EC503F488EA668C99 /* AppModel.swift in Sources */,
+				DC18655FCD0AC6CFC81A2F9B /* AttachmentManager.swift in Sources */,
+				EDE628DEFDC844C1CB8A4BBD /* AutoAttacher.swift in Sources */,
+				09230484299EDC0F400280C6 /* DaemonClient.swift in Sources */,
+				BA0477DBA4C98B7B3576BFC9 /* DaemonController.swift in Sources */,
+				52AE5CF6CE494E25B3BFF19F /* DesignSystem.swift in Sources */,
+				669C2452B6E79D60D961024A /* DiscoveryView.swift in Sources */,
+				180038BC25BC43F6A2055C84 /* DiskImages2Attach.swift in Sources */,
+				87E6E825036FE39796D7E3E0 /* DriverKitStep.swift in Sources */,
+				EF1D01BE484596C586B2AB0D /* ExtensionController.swift in Sources */,
+				883A6B694C0251C07D2D4AA2 /* FSKitDiagnostics.swift in Sources */,
+				7575DD854C8F7BD206C318C7 /* FSKitEnablement.swift in Sources */,
+				918B2DFA6A73784F43CAA3F5 /* FSKitRegistrationAudit.swift in Sources */,
+				2EB13981033B1A07998BEA10 /* FSKitSettingsLink.swift in Sources */,
+				7F5A7475627E23B09A232986 /* FSKitSettingsLinkCheck.swift in Sources */,
+				4268CADFFA80EC1CD9BC8DA4 /* FSKitSteps.swift in Sources */,
+				64ACA7EE0E46B864E97C3CD2 /* InstallLocation.swift in Sources */,
+				4258A470ACC1F04E492CF8EE /* InterfacePicker.swift in Sources */,
+				0B9E422B00D0854F99F34237 /* LastPortal.swift in Sources */,
+				13848FBC8A92D92AB08BCCC4 /* Localization.swift in Sources */,
+				D4F31508F5B71903F7B1AC6F /* LoginItem.swift in Sources */,
+				C02A1419E4654E175A1A1A13 /* MenuBarContent.swift in Sources */,
+				1BA21A43472DEB87EEC5DA4F /* MenuBarLabel.swift in Sources */,
+				A26AD78AF98818FFA0D833E8 /* NetworkInterfaceNames.swift in Sources */,
+				F9484959CD220E7CDD540BFD /* OtherCopies.swift in Sources */,
+				3FF0E169AE6FC0E83D6CFEAB /* SessionsView.swift in Sources */,
+				1092E11F56B3823FB2EA2E8B /* SetupCoordinator.swift in Sources */,
+				E1D8B08CB27B5AFADC079E27 /* SetupStep.swift in Sources */,
+				7C9A62E8600089287CE516E2 /* SetupView.swift in Sources */,
+				EA60CBCD521B159CFF3437E0 /* SidebarRow.swift in Sources */,
+				31908E7BCA8D25292797F66E /* TargetImportView.swift in Sources */,
+				1607975BB9B6EBCF0450D800 /* TargetsView.swift in Sources */,
+				3FF57378C3648BCBEF60D832 /* UninstallView.swift in Sources */,
+				8CC7A50F93826673A4F3D338 /* Uninstaller.swift in Sources */,
+				D12A1802450A888E403CD16B /* UpdateController.swift in Sources */,
+				71646F0467CA0F4A15C2C867 /* xVolumeApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		5B899C5A26008A5C941A2A6B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				458F94154BE1419AAE81A7D9 /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9F6A977D3EAB69EE4C402A87 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6F95C36BEC397CFE2F20546E /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B27451B009ACACAF00D7488B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9CE8CF3FFD70B5A87023527C /* xVolumeBootstrap.cpp in Sources */,
+				91FE2088C687CDE3667F6333 /* xVolumeBootstrap.iig in Sources */,
+				29D7CAE540618DB12C057E88 /* xVolumeDext.cpp in Sources */,
+				2BCFD697AEE8E7076B8E5178 /* xVolumeDext.iig in Sources */,
+				3EA00E6A7413FDF1FCA983A8 /* xVolumeUserClient.cpp in Sources */,
+				BD21F056D14A888E796B1D25 /* xVolumeUserClient.iig in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C8C376AFA0E304AF0950AC56 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2720D11739B86ED27167E0A2 /* DockTilePlugin.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		02F425D3C0C7F3EF23404102 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 99B7205D37783CFC4595C57C /* xvold */;
+			targetProxy = F02DC09ED5585B057E79AAF9 /* PBXContainerItemProxy */;
+		};
+		51053721BE7EAC0376983F7F /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 16E4089F61CBEC74FE5CD6C1 /* xVolumeFSExtension */;
+			targetProxy = AD801152D031CB58D53F8BE6 /* PBXContainerItemProxy */;
+		};
+		A476A0096599FBABF2BBEADE /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 19CB0438A90497F6ECDFA5CE /* DockTilePlugin */;
+			targetProxy = 2E952171EFB7227B1BB3DB0C /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		9CBA4548044AEDD52B4FC7D2 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				444480BB358816281E466993 /* en */,
+				73D7A1264B8C4A278B9425B2 /* zh-Hans */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
+
+/* Begin XCBuildConfiguration section */
+		00DBFF5D184D7F7126CBEE26 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = xvolume;
+				CODE_SIGN_ENTITLEMENTS = xVolumeApp/xVolumeApp.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = xVolumeApp/Info.plist;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.wangan.xvolume;
+				PRODUCT_NAME = xVolume;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		0240B6C4C6E97973C6331870 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = DockTilePlugin/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.wangan.xvolume.docktile;
+				PRODUCT_NAME = "xVolume Dock";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				WRAPPER_EXTENSION = docktileplugin;
+			};
+			name = Release;
+		};
+		168D8C91AE1820B6E165BA17 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64e;
+				CODE_SIGN_ENTITLEMENTS = xVolumeDext/xVolumeDext.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				DRIVERKIT_DEPLOYMENT_TARGET = 24.0;
+				INFOPLIST_FILE = xVolumeDext/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				ONLY_ACTIVE_ARCH = NO;
+				OTHER_LDFLAGS = "-framework DriverKit -framework SCSIControllerDriverKit";
+				PRODUCT_BUNDLE_IDENTIFIER = io.wangan.xvolume.dext;
+				PRODUCT_NAME = io.wangan.xvolume.dext;
+				SDKROOT = driverkit;
+				SUPPORTED_PLATFORMS = driverkit;
+			};
+			name = Debug;
+		};
+		365FB25051DC13838FDDA24E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "$(XVOLD_CODE_SIGN_ENTITLEMENTS)";
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				EXECUTABLE_NAME = xvold;
+				INFOPLIST_FILE = xvold/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.wangan.xvolume.daemon;
+				PRODUCT_NAME = io.wangan.xvolume.daemon;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		4565994B27D969D62D6E7A68 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = xVolumeFSExtension/xVolumeFSExtension.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = xVolumeFSExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.wangan.xvolume.fsext;
+				PRODUCT_NAME = xVolumeFSExtension;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		4A9E3CD61DD6699EB0AB41BF /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "$(XVOLD_CODE_SIGN_ENTITLEMENTS)";
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.wangan.xvolume.daemon;
+				PRODUCT_NAME = xvold;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		5A5BBBFD66A3DB89BEE33460 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "$(XVOLD_CODE_SIGN_ENTITLEMENTS)";
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				EXECUTABLE_NAME = xvold;
+				INFOPLIST_FILE = xvold/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.wangan.xvolume.daemon;
+				PRODUCT_NAME = io.wangan.xvolume.daemon;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		7E99F38D9AFA8CD279D0A62F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = xVolumeFSExtension/xVolumeFSExtension.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = xVolumeFSExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.wangan.xvolume.fsext;
+				PRODUCT_NAME = xVolumeFSExtension;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		86220A776F4700B92F47803C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "$(XVOLD_CODE_SIGN_ENTITLEMENTS)";
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.wangan.xvolume.daemon;
+				PRODUCT_NAME = xvold;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		87263920590B5AAE5E684916 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64e;
+				CODE_SIGN_ENTITLEMENTS = xVolumeDext/xVolumeDext.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				DRIVERKIT_DEPLOYMENT_TARGET = 24.0;
+				INFOPLIST_FILE = xVolumeDext/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				ONLY_ACTIVE_ARCH = NO;
+				OTHER_LDFLAGS = "-framework DriverKit -framework SCSIControllerDriverKit";
+				PRODUCT_BUNDLE_IDENTIFIER = io.wangan.xvolume.dext;
+				PRODUCT_NAME = io.wangan.xvolume.dext;
+				SDKROOT = driverkit;
+				SUPPORTED_PLATFORMS = driverkit;
+			};
+			name = Release;
+		};
+		B77A38EB04C426BB03BEC426 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 57;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.9.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+				XVOLD_CODE_SIGN_ENTITLEMENTS = "";
+			};
+			name = Debug;
+		};
+		BA75A465A009321A13FD1739 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 57;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.9.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+				XVOLD_CODE_SIGN_ENTITLEMENTS = "";
+			};
+			name = Release;
+		};
+		C6AADDB3B58CAE5E37DB0499 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = DockTilePlugin/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.wangan.xvolume.docktile;
+				PRODUCT_NAME = "xVolume Dock";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				WRAPPER_EXTENSION = docktileplugin;
+			};
+			name = Debug;
+		};
+		E4A85F7D3BE0363EB4DF8527 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = xvolume;
+				CODE_SIGN_ENTITLEMENTS = xVolumeApp/xVolumeApp.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = xVolumeApp/Info.plist;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.wangan.xvolume;
+				PRODUCT_NAME = xVolume;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		053E72403646F5A36AA12937 /* Build configuration list for PBXNativeTarget "DockTilePlugin" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C6AADDB3B58CAE5E37DB0499 /* Debug */,
+				0240B6C4C6E97973C6331870 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		32D6205F32CAB359A81446C5 /* Build configuration list for PBXNativeTarget "xVolumeApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				00DBFF5D184D7F7126CBEE26 /* Debug */,
+				E4A85F7D3BE0363EB4DF8527 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		4CFA29ACD738676375561AEF /* Build configuration list for PBXNativeTarget "xVolumeFSExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				7E99F38D9AFA8CD279D0A62F /* Debug */,
+				4565994B27D969D62D6E7A68 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A600ADBE46FF1AAEF6396612 /* Build configuration list for PBXNativeTarget "xVolumeDext" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				168D8C91AE1820B6E165BA17 /* Debug */,
+				87263920590B5AAE5E684916 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		CB2BD7236B6F59E02E46DDFE /* Build configuration list for PBXNativeTarget "xVolumeDaemonBundle" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5A5BBBFD66A3DB89BEE33460 /* Debug */,
+				365FB25051DC13838FDDA24E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		EA0B907CED4CCBB6EB97D795 /* Build configuration list for PBXProject "xVolume" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B77A38EB04C426BB03BEC426 /* Debug */,
+				BA75A465A009321A13FD1739 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F8A9FFDD560D4BECB721C2D8 /* Build configuration list for PBXNativeTarget "xvold" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				4A9E3CD61DD6699EB0AB41BF /* Debug */,
+				86220A776F4700B92F47803C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		9EBA0D2CAF4EC31D1E5E2038 /* XCLocalSwiftPackageReference ".." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ..;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		C0322499D97CC3DC1508BF97 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = exactVersion;
+				version = 2.10.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		28E487010791D1DD2709067F /* XVolumeDaemonKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = XVolumeDaemonKit;
+		};
+		2C90B64FA95E50D3DE10CF4D /* XVolumeCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = XVolumeCore;
+		};
+		9AC6F0FF91A77E1DE955CCA0 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C0322499D97CC3DC1508BF97 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+		9FEAC8442550DA3AA5ECB3C9 /* XVolumeFS */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = XVolumeFS;
+		};
+		E8556CD03E75CCDF080E605B /* XVolumeCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = XVolumeCore;
+		};
+		EF659C04729656B16FA585F7 /* XVolumeCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = XVolumeCore;
+		};
+		F71651B997C1C1AEDFEE736E /* XVolumeCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = XVolumeCore;
+		};
+		F9A6067B82B167C6D9E428C5 /* XVolumeDaemonKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = XVolumeDaemonKit;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 1C9C32CE44C1A11F28D5B4F4 /* Project object */;
+}

@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>xVolumeFSExtension</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.wangan.xvolume.fsext</string>
+    <key>CFBundlePackageType</key>
+    <string>XPC!</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$(MARKETING_VERSION)</string>
+    <key>CFBundleVersion</key>
+    <string>$(CURRENT_PROJECT_VERSION)</string>
+    <!-- Suspect #3 from docs/fskit-notes.md:214 for why the System
+         Settings switch refuses to enable this module: Apple's own modules set
+         LSMinimumSystemVersion and ours did not. fskit_agent validates modules
+         at startup and silently prunes the ones it rejects, so an eligibility
+         judgement is exactly the shape of failure observed. Inert metadata, so
+         setting it costs nothing even if it turns out not to be the cause.
+         (Suspect #1, EXExtensionPrincipalClass, is deliberately NOT set: a
+         Swift @main extension supplies its entry point via ExtensionFoundation,
+         and a wrong class string breaks instantiation outright. That one is the
+         next lever to pull only if a notarized Release build still refuses.) -->
+    <key>LSMinimumSystemVersion</key>
+    <string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+    <!-- Every FS* key must live INSIDE EXAppExtensionAttributes. At the top
+         level they are silently ignored. Shape copied from Apple's shipping
+         URL-resource module, /System/Library/ExtensionKit/Extensions/
+         com.apple.fskit.ftp.appex — which, like this FSKit module, is a filesystem with
+         no block device behind it. See docs/fskit-notes.md. -->
+    <key>EXAppExtensionAttributes</key>
+    <dict>
+        <key>EXExtensionPointIdentifier</key>
+        <string>com.apple.fskit.fsmodule</string>
+        <key>FSShortName</key>
+        <string>xvolume</string>
+        <!-- FSKit serves the LUN as a file; there is no block device. -->
+        <key>FSSupportsBlockResources</key>
+        <false/>
+        <key>FSSupportsGenericURLResources</key>
+        <true/>
+        <key>FSSupportsPathURLs</key>
+        <false/>
+        <key>FSRequiresSecurityScopedPathURLResources</key>
+        <false/>
+        <!-- nvme:// is the same module, the same path shape (/<nqn>/<nsid>)
+             and the same daemon call; the daemon picks the protocol from the
+             nqn. prefix. Listed so the mount URL can say what it is. -->
+        <key>FSSupportedSchemes</key>
+        <array>
+            <string>iscsi</string>
+            <string>nvme</string>
+        </array>
+        <!-- Declares that the module supports the mount/activate operation.
+             Without it, mount(8) rejects the module with "Filesystem <name>
+             does not support operation mount" — which is exactly why Apple's
+             own exfat module cannot be mounted with `mount -F` while msdos and
+             ftp can: exfat is the one that omits this key. "o:" matches ftp,
+             the closest analogue (generic-URL resource, no block device). -->
+        <key>FSActivateOptionSyntax</key>
+        <dict>
+            <key>shortOptions</key>
+            <string>o:</string>
+        </dict>
+        <!-- Check/format syntax matched to ftp as well. fskit_agent validates
+             modules at startup and silently prunes rejected ones from
+             enabledModules.plist, so the declaration is kept identical to a
+             known-good shipping module rather than minimal. -->
+        <key>FSCheckOptionSyntax</key>
+        <dict>
+            <key>shortOptions</key>
+            <string>nqy</string>
+        </dict>
+        <key>FSFormatOptionSyntax</key>
+        <dict>
+            <key>shortOptions</key>
+            <string>v</string>
+        </dict>
+        <key>FSMediaTypes</key>
+        <dict/>
+        <key>FSPersonalities</key>
+        <dict/>
+    </dict>
+</dict>
+</plist>

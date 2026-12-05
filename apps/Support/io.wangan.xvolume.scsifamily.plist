@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  VM helper: load the SCSI Parallel family kext at boot.
+
+  IOUserSCSIParallelInterfaceController lives in IOSCSIParallelFamily.kext,
+  which macOS only loads when a real SCSI-parallel HBA matches. Our virtual HBA
+  has no hardware to trigger that, so without this the dext's controller
+  personality fails with "Couldn't alloc class
+  IOUserSCSIParallelInterfaceController" on every boot.
+
+  Install (inside a test VM):
+    sudo cp io.wangan.xvolume.scsifamily.plist /Library/LaunchDaemons/
+    sudo chown root:wheel /Library/LaunchDaemons/io.wangan.xvolume.scsifamily.plist
+    sudo chmod 644       /Library/LaunchDaemons/io.wangan.xvolume.scsifamily.plist
+    sudo launchctl load -w /Library/LaunchDaemons/io.wangan.xvolume.scsifamily.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.wangan.xvolume.scsifamily</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/kmutil</string>
+        <string>load</string>
+        <string>-b</string>
+        <string>com.apple.iokit.IOSCSIParallelFamily</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>/var/log/xvolume-scsifamily.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/xvolume-scsifamily.log</string>
+</dict>
+</plist>

@@ -1,0 +1,10 @@
+{
+  "allowRawBlockWrites": true,
+  "expectedBlockSize": 4096,
+  "expectedCapacityBytes": 107374182400,
+  "expectedProduct": "FILEIO",
+  "expectedProductRevision": "4.0",
+  "expectedVendor": "LIO-ORG",
+  "lun": 0,
+  "targetIQN": "iqn.2026-11.example.storage:scratch-lun0"
+}

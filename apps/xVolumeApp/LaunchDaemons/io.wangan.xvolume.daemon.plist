@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The LaunchDaemon for xvold, registered by SMAppService.daemon(plistName:).
+
+  Three rules this file has to obey, each of which fails silently if broken:
+
+    * The filename must equal Label + ".plist". SMAppService looks the service
+      up by the plist's filename, and a mismatch registers a service that can
+      never be found again — including by unregister().
+    * It must be at Contents/Library/LaunchDaemons/, not Contents/Resources/.
+    * BundleProgram, never Program. BundleProgram is resolved relative to the
+      app bundle, so the daemon keeps working when the user moves the app.
+      An absolute Program would go stale the moment they did.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.wangan.xvolume.daemon</string>
+
+    <key>BundleProgram</key>
+    <string>Contents/MacOS/xvold</string>
+
+    <!-- The daemon vends its XPC service via NSXPCListener(machServiceName:),
+         which only works if launchd owns the name — running the binary from a
+         shell gets a listener with nothing attached to it. Declaring it here is
+         also what makes the daemon start on demand: the FSKit extension's first
+         connection launches it. -->
+    <key>MachServices</key>
+    <dict>
+        <key>io.wangan.xvolume.daemon</key>
+        <true/>
+    </dict>
+
+    <!-- Makes System Settings → Login Items show "xVolume" instead of a
+         bare reverse-DNS label. The user is being asked to approve a background
+         item that runs as root; they should be able to tell what it belongs to. -->
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>io.wangan.xvolume</string>
+    </array>
+
+    <key>ProcessType</key>
+    <string>Adaptive</string>
+
+    <!-- Deliberately no RunAtLoad and no KeepAlive: the daemon is started on
+         demand by a MachServices lookup and stays up on its own while it holds
+         sessions.
+
+         xvold logs through os.Logger; see Sources/XVolumeDaemon/DaemonLog.swift.
+
+             log show --predicate 'subsystem == "io.wangan.xvolume"' --last 1h
+
+         Deliberately no EnvironmentVariables. XVOLUME_WRITE_THROUGH is still read
+         from the daemon environment for the dev loop and crash-consistency tests. -->
+</dict>
+</plist>

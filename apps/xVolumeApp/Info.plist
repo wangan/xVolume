@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>zh-Hans</string>
+    </array>
+    <key>CFBundleName</key>
+    <string>xVolume</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.wangan.xvolume</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$(MARKETING_VERSION)</string>
+    <key>CFBundleVersion</key>
+    <string>$(CURRENT_PROJECT_VERSION)</string>
+    <!-- Sparkle auto-update is disabled in xVolume (SUFeedURL and
+         SUPublicEDKey are empty). -->
+    <key>SUFeedURL</key>
+    <string></string>
+    <key>SUPublicEDKey</key>
+    <string></string>
+    <key>SUEnableAutomaticChecks</key>
+    <false/>
+    <key>SUAutomaticallyUpdate</key>
+    <false/>
+    <key>SUAllowsAutomaticUpdates</key>
+    <false/>
+    <key>LSMinimumSystemVersion</key>
+    <string>26.0</string>
+    <!-- Draws icon.png straight into the Dock tile while the app isn't
+         running, bypassing macOS 26's forced squircle backdrop. See
+         DockTilePlugin/Sources/DockTilePlugin.swift. -->
+    <key>NSDockTilePlugIn</key>
+    <string>xVolume Dock.docktileplugin</string>
+    <!-- Opens the main window and nothing else, for a request made while the
+         app is in the background. See MainWindowURL in MenuBarLabel.swift. -->
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>io.wangan.xvolume.window</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>io.wangan.xvolume</string>
+            </array>
+        </dict>
+    </array>
+    <key>NSHumanReadableCopyright</key>
+    <string>xVolume</string>
+</dict>
+</plist>

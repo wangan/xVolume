@@ -1,0 +1,188 @@
+//
+//  UpdateController.swift
+//  Sparkle, with the one rule this app cannot compromise on.
+//
+//  **An update replaces the app bundle. If a LUN is attached when that happens,
+//  the FSKit extension serving it is replaced underneath a live filesystem.**
+//  That is not an inconvenience, it is data loss.
+//
+//  So installation is postponed while anything is attached, and automatic
+//  installation is off entirely. The cost is that updates land later.
+//
+//  Nothing here handles the *post*-update repair. It does not need to: replacing
+//  the bundle drops the extension's registration, and the setup machine
+//  re-checks every condition on every launch — a Sparkle relaunch is a launch.
+//
+//  The updater starts when the app delegate says so, not in `init`. A login
+//  launch is meant to be silent while marked targets attach, and an update
+//  alert is a window; so on that launch Sparkle starts only once the
+//  auto-attach run is over. Until `start()` no check can find an update, which
+//  is why the postpone path below needs no "run in progress" input.
+//
+
+import AppKit
+import Combine
+import Foundation
+#if canImport(Sparkle)
+import Sparkle
+#endif
+import SwiftUI
+
+@MainActor
+final class UpdateController: NSObject, ObservableObject {
+    /// Set by the app model so the postpone check can see live state without
+    /// this class owning any.
+    var isAnythingAttached: () -> Bool = { false }
+    /// What is attached, in the user's words — the dialog names the volumes.
+    var attachedVolumeNames: () -> [String] = { [] }
+    /// Offered as the default button, so the dialog that says why the update is
+    /// stuck can also be the thing that unsticks it.
+    var detachEverything: () async -> Void = {}
+
+    @Published private(set) var canCheckForUpdates = false
+    /// Non-nil when an update is downloaded and waiting for volumes to go away.
+    @Published private(set) var pendingUpdateVersion: String?
+
+    #if canImport(Sparkle)
+    private var controller: SPUStandardUpdaterController!
+    #endif
+    /// Sparkle's resume block. @unchecked Sendable: the block is not typed
+    /// Sendable but is only stored and called on the main actor.
+    private struct InstallHandler: @unchecked Sendable {
+        let invoke: () -> Void
+    }
+    private var resumeInstallation: InstallHandler?
+    private var didStart = false
+
+    override init() {
+        super.init()
+        #if canImport(Sparkle)
+        controller = SPUStandardUpdaterController(
+            startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
+        #endif
+        // Sparkle auto-update is disabled in xVolume (SUFeedURL is empty).
+        canCheckForUpdates = false
+    }
+
+    /// Automatic updater startup is disabled in xVolume.
+    func start() {
+        didStart = true
+    }
+
+    func checkForUpdates() {
+        guard canCheckForUpdates else { return }
+        #if canImport(Sparkle)
+        controller.checkForUpdates(nil)
+        #endif
+    }
+
+    /// Called after a detach, in case an update has been waiting for one.
+    func installPendingUpdateIfReady() {
+        guard let resume = resumeInstallation, !isAnythingAttached() else { return }
+        resumeInstallation = nil
+        pendingUpdateVersion = nil
+        resume.invoke()
+    }
+}
+
+#if canImport(Sparkle)
+extension UpdateController: SPUUpdaterDelegate {
+    /// The rule: called before Sparkle replaces the bundle; returning true
+    /// holds installation until the last volume is detached (or the next
+    /// launch, when nothing is attached).
+    nonisolated func updater(_ updater: SPUUpdater,
+                             shouldPostponeRelaunchForUpdate item: SUAppcastItem,
+                             untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
+        let handler = InstallHandler(invoke: installHandler)
+        let version = item.displayVersionString
+        return MainActor.assumeIsolated {
+            guard isAnythingAttached() else { return false }
+            pendingUpdateVersion = version
+            resumeInstallation = handler
+            // Scheduled: this method owes Sparkle a Bool synchronously, and a
+            // modal here would hold Sparkle's teardown open behind a click.
+            Task { @MainActor [weak self] in
+                self?.explainPostponement(version: version)
+            }
+            return true
+        }
+    }
+}
+#endif
+
+// MARK: - Saying so
+
+private extension UpdateController {
+    /// The dialog the user gets instead of silence.
+    func explainPostponement(version: String) {
+        let names = attachedVolumeNames()
+        let subject = names.isEmpty
+            ? "a volume that is attached"
+            : ListFormatter.localizedString(byJoining: names.map { "“\($0)”" })
+
+        NSApp.activate()
+
+        let alert = NSAlert()
+        // Informational, not a warning: refusing is the app working correctly.
+        alert.alertStyle = .informational
+        alert.messageText = "Version \(version) will install after you detach"
+        alert.informativeText = """
+            Installing now would replace the filesystem extension that \
+            \(subject) is using, and anything writing to it at that moment \
+            would lose the process answering its reads and writes.
+
+            The update is downloaded and ready. It will install itself and \
+            relaunch the app as soon as the last volume is detached, or the \
+            next time you launch.
+            """
+        alert.addButton(withTitle: "Detach and Install")
+        alert.addButton(withTitle: "Later")
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Task { @MainActor [weak self] in
+            await self?.detachEverything()
+            // The attachment sink also reaches this; it clears its handler
+            // before invoking, so arriving twice is harmless.
+            self?.installPendingUpdateIfReady()
+        }
+    }
+}
+
+// MARK: - Menu item
+
+/// The menu bar popover's row, styled like the rows around it. A separate
+/// view so `@ObservedObject` sits on something that actually redraws —
+/// observing `AppModel` does not propagate `UpdateController`'s changes.
+struct CheckForUpdatesButton: View {
+    @ObservedObject var updates: UpdateController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Button { updates.checkForUpdates() } label: {
+                Label(L10n.tr("updates.check"), systemImage: "arrow.down.circle")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .padding(.horizontal, 12).padding(.vertical, 5)
+            }
+            .buttonStyle(.plain)
+            .disabled(!updates.canCheckForUpdates)
+
+            if let version = updates.pendingUpdateVersion {
+                Text(L10n.fmt("updates.pending_note", version))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12)
+            }
+        }
+    }
+}
+
+struct AppMenuUpdatesItem: View {
+    @ObservedObject var updates: UpdateController
+
+    var body: some View {
+        Button(L10n.tr("updates.check")) { updates.checkForUpdates() }
+            .disabled(!updates.canCheckForUpdates)
+    }
+}
