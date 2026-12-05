@@ -1280,4 +1280,130 @@ struct NVMePerfRegressionTests {
         await nvmeQueue.close()
     }
     #endif
+
+    @Test("Round 2: Timed NVMeQueue submit/submitBlockIO while sendPipeline is backpressured times out cleanly")
+    func round2BackpressuredTimedSubmitTimesOutCleanly() async throws {
+        final class StallingDirectNVMeTransport: DirectAsyncSendTransport, @unchecked Sendable {
+            let base: LocalPipeEndpoint
+            let maxPipelinedSends = 1
+            let state = OSAllocatedUnfairLock(initialState: (
+                stall: false,
+                held: [@Sendable ((any Error)?) -> Void]()
+            ))
+
+            init(base: LocalPipeEndpoint) { self.base = base }
+
+            func send(_ data: Data) async throws { try await base.send(data) }
+            func sendBatch(_ frames: [Data]) async throws {
+                var combined = Data()
+                for f in frames { combined.append(f) }
+                try await base.send(combined)
+            }
+
+            func enqueueDirectSend(_ data: Data, completion: @escaping @Sendable ((any Error)?) -> Void) {
+                let stalled = state.withLock { s -> Bool in
+                    if s.stall {
+                        s.held.append(completion)
+                        return true
+                    }
+                    return false
+                }
+                if stalled { return }
+                Task {
+                    do {
+                        try await self.base.send(data)
+                        completion(nil)
+                    } catch {
+                        completion(error)
+                    }
+                }
+            }
+
+            func enqueueDirectSendBatch(
+                _ frames: [Data],
+                totalBytes: Int,
+                completion: @escaping @Sendable ((any Error)?) -> Void
+            ) {
+                var combined = Data(capacity: totalBytes)
+                for f in frames { combined.append(f) }
+                enqueueDirectSend(combined, completion: completion)
+            }
+
+            func receive() async throws -> Data? { try await base.receive() }
+            func close() async {
+                let cbs = state.withLock { s -> [@Sendable ((any Error)?) -> Void] in
+                    let out = s.held
+                    s.held = []
+                    return out
+                }
+                await base.close()
+                for cb in cbs { cb(TransportError.closed) }
+            }
+        }
+
+        let payload256K = Data(repeating: 0xCD, count: 262_144)
+
+        // Test both submitBlockIO and submit(_:timeout:) while sendPipeline is backpressured (> 4 MiB).
+        for useBlockIO in [true, false] {
+            let (rawClient, serverEnd) = LocalPipeEndpoint.pair()
+            let tx = StallingDirectNVMeTransport(base: rawClient)
+            let server = MiniNVMeQueueServer(transport: serverEnd, holdIOCommands: true)
+            let serverTask = Task { await server.run() }
+            defer { serverTask.cancel() }
+
+            let queue = NVMeQueue(
+                transport: tx,
+                queueID: 1,
+                entries: 64,
+                requestDigests: false,
+                maxPDUBytes: 1 << 20,
+                inCapsuleLimit: 262_144
+            )
+            _ = try await queue.connect(
+                host: NVMeHostIdentity(uuid: UUID()),
+                subsystemNQN: "nqn.2026-12.test:nvme-bp-timeout",
+                controllerID: 1,
+                keepAliveMS: 0
+            )
+
+            tx.state.withLock { $0.stall = true }
+            var fillers: [Task<NVMeCompletion, any Error>] = []
+            for _ in 0 ..< 17 { // 17 x 256 KiB = 4.25 MiB > 4 MiB maxQueuedBytes
+                fillers.append(Task {
+                    try await queue.submitBlockIO(
+                        opcode: NVMeOpcode.NVM.write,
+                        nsid: 1,
+                        slba: 0,
+                        blocks: 64,
+                        fua: false,
+                        data: payload256K,
+                        timeout: .seconds(10)
+                    )
+                })
+            }
+            try await Task.sleep(for: .milliseconds(20))
+
+            let t0 = ContinuousClock.now
+            await #expect(throws: DeadlineError.self) {
+                if useBlockIO {
+                    _ = try await queue.submitBlockIO(
+                        opcode: NVMeOpcode.NVM.read,
+                        nsid: 1,
+                        slba: 0,
+                        blocks: 1,
+                        fua: false,
+                        expectedRead: 4096,
+                        timeout: .milliseconds(50)
+                    )
+                } else {
+                    let readSQE = NVMeCommands.read(commandID: 0, nsid: 1, slba: 0, blocks: 1, blockSize: 4096)
+                    _ = try await queue.submit(readSQE, expectedRead: 4096, timeout: .milliseconds(50))
+                }
+            }
+            let elapsed = t0.duration(to: ContinuousClock.now)
+            #expect(elapsed < .seconds(2), "Backpressured timed NVMe submit took too long: \(elapsed)")
+            _ = await queue.waitClosed()
+            for f in fillers { f.cancel(); _ = await f.result }
+        }
+    }
 }

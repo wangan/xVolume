@@ -477,9 +477,22 @@ public actor ISCSIConnection {
             state.withLock { $0.completedFrameID >= id }
         }
 
-        /// Synchronously appends `bytes` to the FIFO wire queue and either
-        /// submits directly to `DirectAsyncSendTransport` or wakes the worker.
-        func enqueue(_ bytes: Data) throws -> UInt64 {
+        struct SendKick: Sendable {
+            fileprivate let directTransport: (any DirectAsyncSendTransport)?
+            fileprivate let workerWake: UnsafeContinuation<Bool, Never>?
+        }
+
+        private static let deadlineTimerQueue = DispatchQueue(
+            label: "xvolume.iscsi.send.deadline",
+            qos: .userInitiated
+        )
+
+        /// Synchronously appends `bytes` to the FIFO wire queue WITHOUT invoking
+        /// transport sends or resuming worker continuations. Callers holding
+        /// `coreLock` MUST call `enqueueDeferred` inside the lock (preserving
+        /// strict CmdSN FIFO order) and invoke `kick(_:)` immediately after
+        /// releasing `coreLock` to avoid lock contention and re-entrancy deadlock.
+        func enqueueDeferred(_ bytes: Data) throws -> (id: UInt64, kick: SendKick) {
             if let directTransport {
                 let outcome: Result<(id: UInt64, shouldDrain: Bool), any Error> = state.withLock { s in
                     if let err = s.closedError {
@@ -498,10 +511,7 @@ public actor ISCSIConnection {
                 }
                 switch outcome {
                 case .success(let ok):
-                    if ok.shouldDrain {
-                        drainDirectSubmissions(directTransport)
-                    }
-                    return ok.id
+                    return (ok.id, SendKick(directTransport: ok.shouldDrain ? directTransport : nil, workerWake: nil))
                 case .failure(let err):
                     throw err
                 }
@@ -527,11 +537,29 @@ public actor ISCSIConnection {
             }
             switch result {
             case .success(let ok):
-                ok.wake?.resume(returning: true)
-                return ok.id
+                return (ok.id, SendKick(directTransport: nil, workerWake: ok.wake))
             case .failure(let err):
                 throw err
             }
+        }
+
+        /// Triggers direct submission or worker wakeup for a prior `enqueueDeferred`
+        /// call. MUST be called outside `coreLock`.
+        @inline(__always)
+        func kick(_ kick: SendKick) {
+            if let directTransport = kick.directTransport {
+                drainDirectSubmissions(directTransport)
+            }
+            if let wake = kick.workerWake {
+                wake.resume(returning: true)
+            }
+        }
+
+        /// Convenience for callers already outside `coreLock`.
+        func enqueue(_ bytes: Data) throws -> UInt64 {
+            let (id, sendKick) = try enqueueDeferred(bytes)
+            kick(sendKick)
+            return id
         }
 
         /// Enqueues `bytes` and suspends until the transport finishes sending
@@ -771,25 +799,71 @@ public actor ISCSIConnection {
             spaceCallback?()
         }
 
-        /// Waits until the pipeline drops below its backpressure threshold.
-        /// Cancellation-aware: removes the waiter and throws `CancellationError`.
-        func waitForSpace() async throws {
+        /// Waits until the pipeline drops below its backpressure threshold,
+        /// optionally bounded by `deadlineNanos` (0 = no deadline).
+        /// Cancellation- and deadline-aware: removes the waiter cleanly.
+        func waitForSpace(deadlineNanos: UInt64 = 0) async throws {
+            if deadlineNanos != 0 && DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                throw DeadlineError.timedOut
+            }
             let token: UInt64 = state.withLock { s in
                 let t = s.nextWaiterToken
                 s.nextWaiterToken &+= 1
                 return t
+            }
+            let timerBox: OSAllocatedUnfairLock<(finished: Bool, timer: DispatchSourceTimer?)>? = deadlineNanos != 0
+                ? OSAllocatedUnfairLock(initialState: (false, nil))
+                : nil
+            defer {
+                if let timerBox {
+                    let timer = timerBox.withLock { s -> DispatchSourceTimer? in
+                        s.finished = true
+                        let old = s.timer
+                        s.timer = nil
+                        return old
+                    }
+                    timer?.cancel()
+                }
             }
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
                     let immediate: Result<Void, any Error>? = state.withLock { s in
                         if let err = s.closedError { return .failure(err) }
                         if Task.isCancelled { return .failure(CancellationError()) }
+                        if deadlineNanos != 0 && DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                            return .failure(DeadlineError.timedOut)
+                        }
                         if !s.isBackpressured { return .success(()) }
                         s.spaceWaiters.append(SpaceWaiter(token: token, continuation: cont))
                         return nil
                     }
                     if let immediate {
                         cont.resume(with: immediate)
+                        return
+                    }
+                    if deadlineNanos != 0, let timerBox {
+                        let timer = DispatchSource.makeTimerSource(queue: Self.deadlineTimerQueue)
+                        timer.setEventHandler { [weak self] in
+                            guard let self else { return }
+                            let expired: CheckedContinuation<Void, any Error>? = self.state.withLock { s in
+                                guard let idx = s.spaceWaiters.firstIndex(where: { $0.token == token }) else {
+                                    return nil
+                                }
+                                return s.spaceWaiters.remove(at: idx).continuation
+                            }
+                            expired?.resume(throwing: DeadlineError.timedOut)
+                        }
+                        timer.schedule(
+                            deadline: DispatchTime(uptimeNanoseconds: deadlineNanos),
+                            leeway: .milliseconds(5)
+                        )
+                        timer.resume()
+                        let cancelNow = timerBox.withLock { s -> Bool in
+                            if s.finished { return true }
+                            s.timer = timer
+                            return false
+                        }
+                        if cancelNow { timer.cancel() }
                     }
                 }
             } onCancel: { [weak self] in
@@ -1199,12 +1273,17 @@ public actor ISCSIConnection {
     // MARK: - Inline Per-Connection Deadline Timer
 
     @inline(__always)
-    private static func durationToNanos(_ duration: Duration) -> UInt64 {
-        let c = duration.components
+    private static func deadlineNanos(for timeout: Duration?) -> UInt64 {
+        guard let timeout else { return 0 }
+        let c = timeout.components
         if c.seconds < 0 || (c.seconds == 0 && c.attoseconds <= 0) { return 1 }
-        let secNanos = UInt64(clamping: c.seconds) &* 1_000_000_000
-        let subNanos = UInt64(max(0, c.attoseconds)) / 1_000_000_000
-        return max(1, secNanos &+ subNanos)
+        let secNanos = UInt64(clamping: c.seconds).multipliedReportingOverflow(by: 1_000_000_000)
+        let subNanos = UInt64(max(0, c.attoseconds / 1_000_000_000))
+        let total = secNanos.overflow ? (UInt64.max / 2) : (secNanos.partialValue &+ subNanos)
+        let now = DispatchTime.now().uptimeNanoseconds
+        let sum = now.addingReportingOverflow(total)
+        let clamped = sum.overflow ? (UInt64.max - 1) : sum.partialValue
+        return clamped == 0 ? 1 : clamped
     }
 
     @inline(__always)
@@ -1466,9 +1545,7 @@ public actor ISCSIConnection {
         timeout: Duration?
     ) async throws -> SCSITaskResult {
         try Task.checkCancellation()
-        let deadlineNanos: UInt64 = timeout.map {
-            DispatchTime.now().uptimeNanoseconds &+ Self.durationToNanos($0)
-        } ?? 0
+        let deadlineNanos = Self.deadlineNanos(for: timeout)
 
         // For writes carrying immediate/unsolicited payload, prepare the wire
         // buffer (fused payload copy + DataDigest) OUTSIDE `coreLock` so lock
@@ -1516,7 +1593,7 @@ public actor ISCSIConnection {
 
         while enrolled == nil {
             enum Step {
-                case submitted(itt: UInt32, pending: PendingTask)
+                case submitted(itt: UInt32, pending: PendingTask, kick: OutboundSendPipeline.SendKick)
                 case waitSpace
                 case waitWindow(WindowWaiter)
                 case sendFailed(any Error)
@@ -1657,8 +1734,11 @@ public actor ISCSIConnection {
                     }
                 }
 
+                let sendKick: OutboundSendPipeline.SendKick
                 do {
-                    pending.sendFrameID = try sendPipeline.enqueue(wireBytes)
+                    let (frameID, kick) = try sendPipeline.enqueueDeferred(wireBytes)
+                    pending.sendFrameID = frameID
+                    sendKick = kick
                 } catch {
                     s.pendingTasks.removeValue(forKey: itt)
                     return (.sendFailed(error), [], false)
@@ -1667,22 +1747,30 @@ public actor ISCSIConnection {
                 if deadlineNanos != 0 && deadlineNanos < s.deadlineTimerTargetNanos {
                     armDeadlineTimerLocked(&s, targetNanos: deadlineNanos)
                 }
-                return (.submitted(itt: itt, pending: pending), [], false)
+                return (.submitted(itt: itt, pending: pending, kick: sendKick), [], false)
             }
             holdsPermit = nextPermit
 
             for w in wakeOthers { w.resume() }
 
             switch step {
-            case let .submitted(itt, pending):
+            case let .submitted(itt, pending, kick):
+                sendPipeline.kick(kick)
                 enrolled = (itt, pending)
             case .failed(let err):
+                if err is DeadlineError {
+                    await close(reason: .closed)
+                }
                 throw err
             case .waitSpace:
                 do {
-                    try await sendPipeline.waitForSpace()
+                    try await sendPipeline.waitForSpace(deadlineNanos: deadlineNanos)
+                } catch is DeadlineError {
+                    await close(reason: .closed)
+                    throw DeadlineError.timedOut
                 } catch {
                     if deadlineNanos != 0 && DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                        await close(reason: .closed)
                         throw DeadlineError.timedOut
                     }
                     throw error
@@ -1756,7 +1844,7 @@ public actor ISCSIConnection {
         try await waitForImmediateSendReady()
 
         let completion = Awaitable<Void>()
-        let enqueueOutcome: Result<UInt32, any Error> = try coreLock.withLock { s in
+        let enqueueOutcome: Result<(UInt32, OutboundSendPipeline.SendKick), any Error> = try coreLock.withLock { s in
             try Self.ensureOpenLocked(s)
             let itt = Self.allocateITTLocked(&s)
             var nop = NopOutPDU()
@@ -1768,16 +1856,18 @@ public actor ISCSIConnection {
             nop.dataSegment = payload
             let wireBytes = s.serializer.serialize(nop)
             do {
-                let frameID = try sendPipeline.enqueue(wireBytes)
+                let (frameID, kick) = try sendPipeline.enqueueDeferred(wireBytes)
                 s.pendingPings[itt] = (frameID: frameID, completion: completion)
-                return .success(itt)
+                return .success((itt, kick))
             } catch {
                 return .failure(error)
             }
         }
         let itt: UInt32
         switch enqueueOutcome {
-        case .success(let id): itt = id
+        case .success(let (id, kick)):
+            sendPipeline.kick(kick)
+            itt = id
         case .failure(let error):
             await close(reason: .connectionLost("send failed: \(error)"))
             throw coreLock.withLock { $0.closeReason ?? ConnectionError.closed }
@@ -1814,7 +1904,7 @@ public actor ISCSIConnection {
         try await waitForImmediateSendReady()
 
         let completion = Awaitable<TMFResponsePDU.Response>()
-        let enqueueOutcome: Result<UInt32, any Error> = try coreLock.withLock { s in
+        let enqueueOutcome: Result<(UInt32, OutboundSendPipeline.SendKick), any Error> = try coreLock.withLock { s in
             try Self.ensureOpenLocked(s)
             let itt = Self.allocateITTLocked(&s)
             var tmf = TMFRequestPDU()
@@ -1833,16 +1923,18 @@ public actor ISCSIConnection {
             tmf.expStatSN = s.expStatSN
             let wireBytes = s.serializer.serialize(tmf)
             do {
-                let frameID = try sendPipeline.enqueue(wireBytes)
+                let (frameID, kick) = try sendPipeline.enqueueDeferred(wireBytes)
                 s.pendingTMFs[itt] = (frameID: frameID, completion: completion)
-                return .success(itt)
+                return .success((itt, kick))
             } catch {
                 return .failure(error)
             }
         }
         let itt: UInt32
         switch enqueueOutcome {
-        case .success(let id): itt = id
+        case .success(let (id, kick)):
+            sendPipeline.kick(kick)
+            itt = id
         case .failure(let error):
             await close(reason: .connectionLost("send failed: \(error)"))
             throw coreLock.withLock { $0.closeReason ?? ConnectionError.closed }
@@ -1874,7 +1966,7 @@ public actor ISCSIConnection {
         let completion = Awaitable<TextParameters>()
         let encodedParams = params.encode()
 
-        let enqueueOutcome: Result<UInt32, any Error> = try coreLock.withLock { s in
+        let enqueueOutcome: Result<(UInt32, OutboundSendPipeline.SendKick), any Error> = try coreLock.withLock { s in
             do {
                 try Self.ensureOpenLocked(s)
             } catch {
@@ -1895,16 +1987,18 @@ public actor ISCSIConnection {
             req.dataSegment = encodedParams
             let wireBytes = s.serializer.serialize(req)
             do {
-                let frameID = try sendPipeline.enqueue(wireBytes)
+                let (frameID, kick) = try sendPipeline.enqueueDeferred(wireBytes)
                 s.pendingText[itt] = (frameID: frameID, buffer: Data(), completion: completion)
-                return .success(itt)
+                return .success((itt, kick))
             } catch {
                 return .failure(error)
             }
         }
         let itt: UInt32
         switch enqueueOutcome {
-        case .success(let id): itt = id
+        case .success(let (id, kick)):
+            sendPipeline.kick(kick)
+            itt = id
         case .failure(let error):
             await close(reason: .connectionLost("send failed: \(error)"))
             throw coreLock.withLock { $0.closeReason ?? ConnectionError.closed }
@@ -1938,7 +2032,7 @@ public actor ISCSIConnection {
         try await waitForImmediateSendReady()
 
         let completion = Awaitable<LogoutResponsePDU>()
-        let enqueueError: (any Error)? = try coreLock.withLock { s in
+        let enqueueOutcome: Result<OutboundSendPipeline.SendKick, any Error> = try coreLock.withLock { s in
             try Self.ensureOpenLocked(s)
             var req = LogoutRequestPDU()
             req.immediate = true
@@ -1949,14 +2043,17 @@ public actor ISCSIConnection {
             req.expStatSN = s.expStatSN
             let wireBytes = s.serializer.serialize(req)
             do {
-                let frameID = try sendPipeline.enqueue(wireBytes)
+                let (frameID, kick) = try sendPipeline.enqueueDeferred(wireBytes)
                 s.pendingLogout = (frameID: frameID, completion: completion)
-                return nil
+                return .success(kick)
             } catch {
-                return error
+                return .failure(error)
             }
         }
-        if let enqueueError {
+        switch enqueueOutcome {
+        case .success(let kick):
+            sendPipeline.kick(kick)
+        case .failure(let enqueueError):
             await close(reason: .connectionLost("send failed: \(enqueueError)"))
             throw coreLock.withLock { $0.closeReason ?? ConnectionError.closed }
         }
@@ -2665,7 +2762,10 @@ public actor ISCSIConnection {
 
             // Direct non-backpressured fast path: avoids spawning an outbound
             // Task and awaiting send completion on every R2T burst <= 256 KiB.
-            if s.readLoopOutboundQueue.isEmpty && !sendPipeline.isBackpressured && length <= Self.r2tWireBatchBytes {
+            // Require `readLoopOutboundTask == nil` so we never overtake or
+            // interleave with an active multi-chunk outbound task whose queue
+            // already popped its last item.
+            if s.readLoopOutboundQueue.isEmpty && s.readLoopOutboundTask == nil && !sendPipeline.isBackpressured && length <= Self.r2tWireBatchBytes {
                 let d = DirectR2T(
                     lun: pending.lun,
                     data: data,
@@ -2926,12 +3026,12 @@ public actor ISCSIConnection {
 
     private nonisolated func sendTextContinuation(itt: UInt32, ttt: UInt32, lun: UInt64) async throws {
         let holdsPermit = try await waitForCommandSlot(shouldContinue: { $0.pendingText[itt] != nil })
-        let sendErr: (any Error)? = coreLock.withLock { s in
+        let outcome: Result<OutboundSendPipeline.SendKick?, any Error> = coreLock.withLock { s in
             guard s.pendingText[itt] != nil else {
                 if holdsPermit && s.windowWakeupsPending > 0 {
                     s.windowWakeupsPending -= 1
                 }
-                return nil
+                return .success(nil)
             }
             let myCmdSN = s.cmdSN
             s.cmdSN &+= 1
@@ -2946,17 +3046,22 @@ public actor ISCSIConnection {
             req.expStatSN = s.expStatSN
             let wireBytes = s.serializer.serialize(req)
             do {
-                let frameID = try sendPipeline.enqueue(wireBytes)
+                let (frameID, kick) = try sendPipeline.enqueueDeferred(wireBytes)
                 if var entry = s.pendingText[itt] {
                     entry.frameID = frameID
                     s.pendingText[itt] = entry
                 }
-                return nil
+                return .success(kick)
             } catch {
-                return error
+                return .failure(error)
             }
         }
-        if let sendErr {
+        switch outcome {
+        case .success(let kick):
+            if let kick {
+                sendPipeline.kick(kick)
+            }
+        case .failure(let sendErr):
             await close(reason: .connectionLost("send failed: \(sendErr)"))
             throw coreLock.withLock { $0.closeReason ?? ConnectionError.closed }
         }

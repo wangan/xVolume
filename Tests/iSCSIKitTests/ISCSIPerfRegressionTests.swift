@@ -1919,4 +1919,298 @@ struct ISCSIPerfRegressionTests {
         await connection.close()
     }
     #endif
+
+    @Test("Round 2: Timed submit while backpressured times out cleanly, and sync DirectAsyncSendTransport completion never deadlocks coreLock")
+    func round2BackpressuredTimedSubmitAndSyncDirectTransportNoDeadlock() async throws {
+        // Synchronous-delivery pipe endpoint so `ScriptedDirectTransport` can
+        // deliver bytes and fire `DirectAsyncSendTransport` completions in strict
+        // FIFO order WITHOUT spawning out-of-order `Task`s.
+        final class SyncPipeEndpoint: ConnectionTransport, @unchecked Sendable {
+            struct PState {
+                var closed = false
+                var chunks: [Data] = []
+                var head = 0
+                var waiter: CheckedContinuation<Data?, any Error>?
+            }
+            let incoming = OSAllocatedUnfairLock(initialState: PState())
+            weak var peer: SyncPipeEndpoint?
+
+            static func pair() -> (SyncPipeEndpoint, SyncPipeEndpoint) {
+                let a = SyncPipeEndpoint()
+                let b = SyncPipeEndpoint()
+                a.peer = b
+                b.peer = a
+                return (a, b)
+            }
+
+            func deliverSync(_ data: Data) throws {
+                guard let peer else { throw TransportError.closed }
+                let wake: CheckedContinuation<Data?, any Error>? = try peer.incoming.withLock { s in
+                    if s.closed { throw TransportError.closed }
+                    if let w = s.waiter {
+                        s.waiter = nil
+                        return w
+                    }
+                    s.chunks.append(data)
+                    return nil
+                }
+                wake?.resume(returning: data)
+            }
+
+            func send(_ data: Data) async throws {
+                try deliverSync(data)
+            }
+
+            func receive() async throws -> Data? {
+                try await withCheckedThrowingContinuation { cont in
+                    let immediate: Data?? = incoming.withLock { s in
+                        if s.head < s.chunks.count {
+                            let d = s.chunks[s.head]
+                            s.head += 1
+                            if s.head >= s.chunks.count {
+                                s.chunks.removeAll(keepingCapacity: true)
+                                s.head = 0
+                            }
+                            return .some(d)
+                        }
+                        if s.closed { return .some(nil) }
+                        s.waiter = cont
+                        return nil
+                    }
+                    if let immediate { cont.resume(returning: immediate) }
+                }
+            }
+
+            func close() async {
+                let peerWake = peer?.incoming.withLock { s -> CheckedContinuation<Data?, any Error>? in
+                    s.closed = true
+                    let w = s.waiter
+                    s.waiter = nil
+                    return w
+                }
+                let selfWake = incoming.withLock { s -> CheckedContinuation<Data?, any Error>? in
+                    s.closed = true
+                    let w = s.waiter
+                    s.waiter = nil
+                    return w
+                }
+                peerWake?.resume(returning: nil)
+                selfWake?.resume(returning: nil)
+            }
+        }
+
+        // DirectAsyncSendTransport mock that can either stall sends (to trigger
+        // backpressure) or invoke completion closures SYNCHRONOUSLY inside
+        // enqueueDirectSend/enqueueDirectSendBatch (testing zero coreLock re-entrancy).
+        final class ScriptedDirectTransport: DirectAsyncSendTransport, @unchecked Sendable {
+            let base: SyncPipeEndpoint
+            let maxPipelinedSends: Int
+            struct State {
+                var stall: Bool = false
+                var syncComplete: Bool = false
+                var pendingCompletions: [(Data, @Sendable ((any Error)?) -> Void)] = []
+                var syncCompletionsFired: Int = 0
+            }
+            let state = OSAllocatedUnfairLock(initialState: State())
+
+            init(base: SyncPipeEndpoint, maxPipelinedSends: Int = 1) {
+                self.base = base
+                self.maxPipelinedSends = maxPipelinedSends
+            }
+
+            func send(_ data: Data) async throws {
+                try base.deliverSync(data)
+            }
+
+            func sendBatch(_ frames: [Data]) async throws {
+                var combined = Data()
+                for f in frames { combined.append(f) }
+                try base.deliverSync(combined)
+            }
+
+            func enqueueDirectSend(_ data: Data, completion: @escaping @Sendable ((any Error)?) -> Void) {
+                let mode = state.withLock { s -> (stall: Bool, sync: Bool) in
+                    if s.stall {
+                        s.pendingCompletions.append((data, completion))
+                        return (true, false)
+                    }
+                    if s.syncComplete {
+                        s.syncCompletionsFired += 1
+                        return (false, true)
+                    }
+                    return (false, false)
+                }
+                if mode.stall { return }
+                let err: (any Error)?
+                do {
+                    try base.deliverSync(data)
+                    err = nil
+                } catch {
+                    err = error
+                }
+                if mode.sync {
+                    // Fire completion SYNCHRONOUSLY right inside enqueueDirectSend
+                    // to verify zero coreLock / sendPipeline.state re-entrancy deadlock!
+                    completion(err)
+                } else {
+                    Task { completion(err) }
+                }
+            }
+
+            func enqueueDirectSendBatch(
+                _ frames: [Data],
+                totalBytes: Int,
+                completion: @escaping @Sendable ((any Error)?) -> Void
+            ) {
+                var combined = Data(capacity: totalBytes)
+                for f in frames { combined.append(f) }
+                enqueueDirectSend(combined, completion: completion)
+            }
+
+            func flushStalledSynchronously() {
+                let items = state.withLock { s -> [(Data, @Sendable ((any Error)?) -> Void)] in
+                    s.stall = false
+                    s.syncComplete = true
+                    let out = s.pendingCompletions
+                    s.pendingCompletions = []
+                    return out
+                }
+                for (data, cb) in items {
+                    do {
+                        try base.deliverSync(data)
+                        cb(nil)
+                    } catch {
+                        cb(error)
+                    }
+                }
+            }
+
+            func receive() async throws -> Data? { try await base.receive() }
+            func close() async {
+                let items = state.withLock { s -> [(Data, @Sendable ((any Error)?) -> Void)] in
+                    let out = s.pendingCompletions
+                    s.pendingCompletions = []
+                    return out
+                }
+                await base.close()
+                for (_, cb) in items { cb(TransportError.closed) }
+            }
+        }
+
+        // Part A: Timed execute() while sendPipeline is backpressured (> 4 MiB queued)
+        // must time out with DeadlineError.timedOut and close the connection promptly.
+        let (ini1, tgt1) = SyncPipeEndpoint.pair()
+        let tx1 = ScriptedDirectTransport(base: ini1, maxPipelinedSends: 1)
+        let peer1 = Peer(pipe: tgt1)
+        let conn1 = ISCSIConnection(
+            transport: tx1,
+            login: makeLoginConfig(initialR2T: false, immediateData: true, offerDigests: false)
+        )
+        async let login1 = conn1.login()
+        try await peer1.performLogin(
+            commandWindow: 64,
+            initialR2T: false,
+            immediateData: true,
+            targetMRDSL: 262_144,
+            firstBurstLength: 262_144,
+            maxBurstLength: 262_144
+        )
+        _ = try await login1
+
+        tx1.state.withLock { $0.stall = true }
+        let payload256K = Data(repeating: 0xAB, count: 262_144)
+        // Enqueue 17 x 256 KiB = 4.25 MiB (> 4 MiB maxQueuedBytes) to trip backpressure.
+        var fillers: [Task<SCSITaskResult, any Error>] = []
+        for _ in 0 ..< 17 {
+            fillers.append(Task {
+                try await conn1.executeBlockIO(
+                    lun: 0,
+                    cdb16: InlineCDB16.write16(lba: 0, blocks: 512, fua: false),
+                    direction: .write(payload256K),
+                    timeout: .seconds(10)
+                )
+            })
+        }
+        try await Task.sleep(for: .milliseconds(20))
+
+        let t0 = ContinuousClock.now
+        await #expect(throws: DeadlineError.self) {
+            _ = try await conn1.execute(SCSITask(lun: 0, cdb: CDB.testUnitReady()), timeout: .milliseconds(50))
+        }
+        let elapsed = t0.duration(to: ContinuousClock.now)
+        #expect(elapsed < .seconds(2), "Backpressured timed submit took too long: \(elapsed)")
+        _ = await conn1.waitClosed()
+        for f in fillers { f.cancel(); _ = await f.result }
+
+        // Part B: Synchronous-completion DirectAsyncSendTransport across a
+        // backpressure -> spaceAvailable transition (invoking spaceCallback ->
+        // wakeWindowWaitersAndResume -> coreLock.withLock synchronously) MUST NOT deadlock.
+        let (ini2, tgt2) = SyncPipeEndpoint.pair()
+        let tx2 = ScriptedDirectTransport(base: ini2, maxPipelinedSends: 1)
+        let peer2 = Peer(pipe: tgt2)
+        let conn2 = ISCSIConnection(
+            transport: tx2,
+            login: makeLoginConfig(initialR2T: false, immediateData: true, offerDigests: false)
+        )
+        async let login2 = conn2.login()
+        try await peer2.performLogin(
+            commandWindow: 64,
+            initialR2T: false,
+            immediateData: true,
+            targetMRDSL: 262_144,
+            firstBurstLength: 262_144,
+            maxBurstLength: 262_144
+        )
+        _ = try await login2
+
+        let totalCmds = 24
+        let responder = Task {
+            for _ in 0 ..< totalCmds {
+                guard case .scsiCommand(let cmd) = try await peer2.nextPDU() else {
+                    throw ConnectionError.protocolError("expected command")
+                }
+                peer2.expCmdSN = cmd.cmdSN &+ 1
+                peer2.maxCmdSN &+= 1
+                var resp = SCSIResponsePDU()
+                resp.status = 0x00
+                resp.initiatorTaskTag = cmd.initiatorTaskTag
+                resp.statSN = peer2.nextStatSN()
+                resp.expCmdSN = peer2.expCmdSN
+                resp.maxCmdSN = peer2.maxCmdSN
+                try await peer2.send(resp)
+            }
+        }
+
+        // First stall 18 x 256 KiB writes (> 4 MiB) so subsequent commands park on backpressure,
+        // then switch to synchronous direct completions and flush — triggering spaceCallback
+        // synchronously while callers submit more commands!
+        tx2.state.withLock { $0.stall = true }
+        var tasks: [Task<SCSITaskResult, any Error>] = []
+        for i in 0 ..< totalCmds {
+            tasks.append(Task {
+                if i < 18 {
+                    return try await conn2.executeBlockIO(
+                        lun: 0,
+                        cdb16: InlineCDB16.write16(lba: UInt64(i * 512), blocks: 512, fua: false),
+                        direction: .write(payload256K),
+                        timeout: .seconds(5)
+                    )
+                } else {
+                    return try await conn2.execute(
+                        SCSITask(lun: 0, cdb: CDB.testUnitReady()),
+                        timeout: .seconds(5)
+                    )
+                }
+            })
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        tx2.flushStalledSynchronously()
+
+        for t in tasks {
+            #expect((try await t.value).isGood)
+        }
+        try await responder.value
+        #expect(tx2.state.withLock { $0.syncCompletionsFired } > 0)
+        await conn2.close()
+    }
 }

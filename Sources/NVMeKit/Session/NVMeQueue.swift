@@ -695,23 +695,73 @@ public actor NVMeQueue {
             for w in readySpace { w.continuation.resume() }
         }
 
-        func waitForSpace() async throws {
+        private static let deadlineTimerQueue = DispatchQueue(
+            label: "xvolume.nvme.send.deadline",
+            qos: .userInitiated
+        )
+
+        func waitForSpace(deadlineNanos: UInt64 = 0) async throws {
+            if deadlineNanos != 0 && DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                throw DeadlineError.timedOut
+            }
             let token: UInt64 = state.withLock { s in
                 let t = s.nextWaiterToken
                 s.nextWaiterToken &+= 1
                 return t
+            }
+            let timerBox: OSAllocatedUnfairLock<(finished: Bool, timer: DispatchSourceTimer?)>? = deadlineNanos != 0
+                ? OSAllocatedUnfairLock(initialState: (false, nil))
+                : nil
+            defer {
+                if let timerBox {
+                    let timer = timerBox.withLock { s -> DispatchSourceTimer? in
+                        s.finished = true
+                        let old = s.timer
+                        s.timer = nil
+                        return old
+                    }
+                    timer?.cancel()
+                }
             }
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
                     let immediate: Result<Void, any Error>? = state.withLock { s in
                         if let err = s.closedError { return .failure(err) }
                         if Task.isCancelled { return .failure(CancellationError()) }
+                        if deadlineNanos != 0 && DispatchTime.now().uptimeNanoseconds >= deadlineNanos {
+                            return .failure(DeadlineError.timedOut)
+                        }
                         if !s.isBackpressured { return .success(()) }
                         s.spaceWaiters.append(SpaceWaiter(token: token, continuation: cont))
                         return nil
                     }
                     if let immediate {
                         cont.resume(with: immediate)
+                        return
+                    }
+                    if deadlineNanos != 0, let timerBox {
+                        let timer = DispatchSource.makeTimerSource(queue: Self.deadlineTimerQueue)
+                        timer.setEventHandler { [weak self] in
+                            guard let self else { return }
+                            let expired: CheckedContinuation<Void, any Error>? = self.state.withLock { s in
+                                guard let idx = s.spaceWaiters.firstIndex(where: { $0.token == token }) else {
+                                    return nil
+                                }
+                                return s.spaceWaiters.remove(at: idx).continuation
+                            }
+                            expired?.resume(throwing: DeadlineError.timedOut)
+                        }
+                        timer.schedule(
+                            deadline: DispatchTime(uptimeNanoseconds: deadlineNanos),
+                            leeway: .milliseconds(5)
+                        )
+                        timer.resume()
+                        let cancelNow = timerBox.withLock { s -> Bool in
+                            if s.finished { return true }
+                            s.timer = timer
+                            return false
+                        }
+                        if cancelNow { timer.cancel() }
                     }
                 }
             } onCancel: { [weak self] in
@@ -1243,9 +1293,6 @@ public actor NVMeQueue {
         let deadlineNanos = Self.deadlineNanos(for: timeout)
 
         var holdsPermit = false
-        if sendPipeline.isBackpressured {
-            try await sendPipeline.waitForSpace()
-        }
 
         let registration: (cid: UInt16, command: PendingCommand, serializer: NVMeTCPSerializer, inCapsuleLimit: Int)
         do {
@@ -1307,7 +1354,7 @@ public actor NVMeQueue {
                     registration = (cid, cmd, serializer, inCapsuleLimit)
                     break
                 case .waitSpace:
-                    try await sendPipeline.waitForSpace()
+                    try await sendPipeline.waitForSpace(deadlineNanos: deadlineNanos)
                     continue
                 case .waitSlot(let waiter):
                     try await awaitSlotWaiter(waiter)
@@ -1367,9 +1414,6 @@ public actor NVMeQueue {
         let deadlineNanos = Self.deadlineNanos(for: timeout)
 
         var holdsPermit = false
-        if sendPipeline.isBackpressured {
-            try await sendPipeline.waitForSpace()
-        }
 
         let registration: (cid: UInt16, command: PendingCommand, serializer: NVMeTCPSerializer, inCapsuleLimit: Int)
         do {
@@ -1431,7 +1475,7 @@ public actor NVMeQueue {
                     registration = (cid, cmd, serializer, inCapsuleLimit)
                     break
                 case .waitSpace:
-                    try await sendPipeline.waitForSpace()
+                    try await sendPipeline.waitForSpace(deadlineNanos: deadlineNanos)
                     continue
                 case .waitSlot(let waiter):
                     try await awaitSlotWaiter(waiter)
