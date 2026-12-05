@@ -1437,4 +1437,759 @@ struct DextBridgePerfTests {
         #expect(c.cacheHitCount == 65_536)
         #expect(c.readBytes == 256 * 1024 * 1024)
     }
+
+    // MARK: - 9. Round 2: 4-Stream Fair BDP, Sorted Cache Lookup & Zero-Alloc Inline Read-Hit Pre-Pass
+
+    @Test("Round 2: 4-stream hot sequential readers avoid cross-stream thrashing, and inline read-hit pre-pass batches 32-task waves")
+    func round2FourStreamFairBDPAndInlineReadHitPrePass() async throws {
+        // Part A: 4 simultaneous hot sequential streams on maxWindows=32 must share
+        // the window pool fairly (depth <= 6 per stream -> 4*7=28 <= 32) without
+        // self-evicting unused windows or triggering waste throttling.
+        let cache = SequentialReadAheadCache(windowBytes: 256 * 1024, maxWindows: 32)
+        let lunCapacity: UInt64 = 64 * 1024 * 1024
+        let streamBases: [UInt64] = [0, 16 * 1024 * 1024, 32 * 1024 * 1024, 48 * 1024 * 1024]
+        var streamCursors = streamBases
+        var maxDepthSeen = 0
+
+        // Sync cache epoch/generation to (1, 1), then seed the initial 256 KiB window
+        // for each of the 4 streams and advance all 4 concurrently across 16 windows
+        // (4 MiB per stream = 16 MiB total).
+        for s in 0 ..< 4 {
+            let base = streamBases[s]
+            let plan = cache.planRead(
+                offset: base,
+                length: 4096,
+                membersCount: 1,
+                blockSize: 4096,
+                lunByteCapacity: lunCapacity,
+                currentGeneration: 1,
+                currentEpoch: 1,
+                maxTransferBytes: 256 * 1024
+            )
+            let data = Data(repeating: UInt8(0x10 + s), count: 256 * 1024)
+            #expect(cache.store(
+                offset: base,
+                data: data,
+                expectedMutationToken: plan.expectedMutationToken,
+                generation: 1,
+                epoch: 1,
+                markLookaheadTriggered: false,
+                demandBytes: 4096
+            ))
+        }
+
+        var nextWindowEnd = streamBases.map { $0 + 256 * 1024 }
+        for _ in 0 ..< 16 {
+            // Consume 64 x 4 KiB = 256 KiB per stream in interleaved 16 KiB steps.
+            for _ in 0 ..< 16 {
+                for s in 0 ..< 4 {
+                    for _ in 0 ..< 4 {
+                        let off = streamCursors[s]
+                        let hit = try #require(
+                            cache.lookupWithHorizon(
+                                offset: off,
+                                length: 4096,
+                                currentGeneration: 1,
+                                currentEpoch: 1
+                            ),
+                            "Stream \(s) offset \(off) must stay resident without cross-stream eviction"
+                        )
+                        if let horizon = hit.triggerLookaheadAfter, hit.recommendedLookaheadDepth > 0 {
+                            if hit.recommendedLookaheadDepth > maxDepthSeen {
+                                maxDepthSeen = hit.recommendedLookaheadDepth
+                            }
+                            let tickets = cache.planLookaheadPrefetches(
+                                afterOffset: horizon,
+                                depth: hit.recommendedLookaheadDepth,
+                                blockSize: 4096,
+                                lunByteCapacity: lunCapacity,
+                                maxTransferBytes: 256 * 1024,
+                                currentGeneration: 1,
+                                currentEpoch: 1
+                            )
+                            for t in tickets {
+                                #expect(cache.completeInFlightWindow(
+                                    id: t.windowID,
+                                    data: Data(repeating: UInt8(0x10 + s), count: t.length),
+                                    generation: 1
+                                ))
+                                nextWindowEnd[s] = max(nextWindowEnd[s], t.offset + UInt64(t.length))
+                            }
+                        }
+                        streamCursors[s] += 4096
+                    }
+                }
+            }
+        }
+
+        let adapt = cache.adaptiveStats()
+        #expect(adapt.effectiveDepthCap == nil, "4-stream fair BDP must not trigger waste depthCap throttling")
+        #expect(!adapt.degradedInitialWindow, "4-stream fair BDP must not degrade initial window")
+        #expect(adapt.settledWastedWindows == 0, "4-stream fair BDP must have 0 wasted evictions (got \(adapt.settledWastedWindows))")
+        #expect(maxDepthSeen <= 6, "4 active streams on 32 windows must cap per-stream depth <= 6 (got \(maxDepthSeen))")
+
+        // Verify cross-window boundary read & selective O(log N) range invalidation on sorted windows.
+        let s0Boundary = streamCursors[0] - 4096
+        let boundaryHit = cache.lookupWithHorizon(
+            offset: s0Boundary - 2048,
+            length: 4096,
+            currentGeneration: 1,
+            currentEpoch: 1
+        )
+        #expect(boundaryHit?.data.count == 4096)
+        cache.invalidateByteRange(offset: streamCursors[0] - 4096, length: 4096)
+        #expect(cache.lookup(offset: streamCursors[0] - 4096, length: 4096, currentGeneration: 1, currentEpoch: 1) == nil)
+        #expect(cache.lookup(offset: streamCursors[1] - 4096, length: 4096, currentGeneration: 1, currentEpoch: 1) != nil,
+                "Range invalidation on stream 0 must leave stream 1's sorted windows intact")
+
+        // Part B: End-to-end 32-task wave sequential read exercising zero-alloc inline pre-pass.
+        let iqn = "iqn.2026-12.io.wangan.xvolume:r2-seq-read-wave"
+        let totalBlocks = 1024 // 4 MiB
+        let disk = RAMDisk(blockSize: 4096, capacityBlocks: UInt64(totalBlocks))
+        for lba in 0 ..< UInt64(totalBlocks) {
+            await disk.write(lba: lba, data: Data(repeating: UInt8((lba &* 13 &+ 5) & 0xFF), count: 4096))
+        }
+        let bgTasks = OSAllocatedUnfairLock<[Task<Void, Never>]>(initialState: [])
+        let core = DaemonCore(initiatorName: "iqn.2026-12.io.wangan.xvolume:r2-seq-init") { _, _, _ in
+            let (ini, tgt, _) = GatedWireLink.pair(oneWayDelay: .microseconds(250))
+            var cfg = MockTargetConfig()
+            cfg.targetName = iqn
+            let target = MockTarget(config: cfg, disk: disk, transport: tgt)
+            let t = Task { await target.run() }
+            bgTasks.withLock { $0.append(t) }
+            return ini
+        }
+        let handle = try await core.login(host: "mock", port: 3260, targetIQN: iqn, lun: 0)
+        defer {
+            Task {
+                try? await core.logout(handle)
+                for t in bgTasks.withLock({ $0 }) { t.cancel() }
+            }
+        }
+
+        let transport = PerfDextTransport()
+        let bridge = DextBridge(transport: transport, maxInFlight: 32, prefetchWindowDepth: 4, taskTimeout: .seconds(5))
+        let pumpTask = Task { _ = await bridge.run(handle: handle, core: core, publishLUN: true) }
+        let pubDl = ContinuousClock.now + .seconds(3)
+        while await bridge.lunBlockSize == 0 && ContinuousClock.now < pubDl {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+
+        transport.resetCounters()
+        let tStart = DispatchTime.now().uptimeNanoseconds
+        let waveSize = 32
+        var tag: UInt64 = 700_000
+        for wave in 0 ..< (totalBlocks / waveSize) {
+            var batch: [FetchedTask] = []
+            batch.reserveCapacity(waveSize)
+            let baseLBA = UInt64(wave * waveSize)
+            let waveFirstTag = tag
+            for i in 0 ..< waveSize {
+                batch.append(FetchedTask(
+                    taskTag: tag,
+                    slotIndex: UInt64(i),
+                    direction: DextDirection.read,
+                    transferLength: 4096,
+                    cdb: Self.makeRead16CDB(lba: baseLBA + UInt64(i), blocks: 1),
+                    cdbLength: 16
+                ))
+                tag &+= 1
+            }
+            transport.enqueue(batch)
+            for i in 0 ..< waveSize {
+                await transport.waitForCompletion(tag: waveFirstTag + UInt64(i))
+            }
+            for i in 0 ..< waveSize {
+                let lba = baseLBA + UInt64(i)
+                #expect(transport.completedRecord(for: waveFirstTag + UInt64(i))?.status == 0x00)
+                #expect(transport.readSlot(UInt64(i), length: 4096) == Data(repeating: UInt8((lba &* 13 &+ 5) & 0xFF), count: 4096))
+            }
+        }
+        let dtSec = max(1e-6, Double(DispatchTime.now().uptimeNanoseconds - tStart) / 1_000_000_000.0)
+        let mibPerSec = (Double(totalBlocks * 4096) / (1024.0 * 1024.0)) / dtSec
+        let c = transport.counters()
+        let stats = bridge.readAheadStats
+        print(String(format: "[DextBridgeR2Bench SeqRead1StreamWave32] 4 MiB: %.1f MiB/s (hits=%llu misses=%llu copyMulti=%d completeBatch=%d)", mibPerSec, stats.hits, stats.misses, c.copyMulti, c.completeBatch))
+        #expect(c.singleComplete == 0)
+        #expect(c.copyMulti >= 16, "32-task inline read-hit waves must scatter via copyMultiToSlots (got \(c.copyMulti))")
+        #expect(c.completeBatch <= 36, "32 waves should complete in ~32 batched IPCs (got \(c.completeBatch))")
+        #expect(stats.misses <= 4, "Expected <= 4 cold misses across 4 MiB sequential read (got \(stats.misses))")
+        #expect(stats.hits >= 800, "Expected high inline hit count on 1024 sequential 4 KiB reads (got \(stats.hits))")
+
+        await bridge.requestGracefulDrain()
+        _ = await pumpTask.value
+    }
+
+    // MARK: - 10. Round 2: QD=16 Random 4 KiB Read (pageFill) & FUA Write Pipeline
+
+    @Test("Round 2: QD=16 random 4 KiB reads (16 KiB pageFill) and FUA writes preserve exact data with zero single-complete fallback")
+    func round2Random4KQD16ReadWriteIOPSAndConsistency() async throws {
+        let iqn = "iqn.2026-12.io.wangan.xvolume:r2-rand4k-qd16"
+        let totalBlocks = 2048 // 8 MiB
+        let disk = RAMDisk(blockSize: 4096, capacityBlocks: UInt64(totalBlocks))
+        for lba in 0 ..< UInt64(totalBlocks) {
+            await disk.write(lba: lba, data: Data(repeating: UInt8((lba ^ 0x5A) & 0xFF), count: 4096))
+        }
+        let bgTasks = OSAllocatedUnfairLock<[Task<Void, Never>]>(initialState: [])
+        let core = DaemonCore(initiatorName: "iqn.2026-12.io.wangan.xvolume:r2-rand-init") { _, _, _ in
+            let (ini, tgt, _) = GatedWireLink.pair(oneWayDelay: .microseconds(100))
+            var cfg = MockTargetConfig()
+            cfg.targetName = iqn
+            let target = MockTarget(config: cfg, disk: disk, transport: tgt)
+            let t = Task { await target.run() }
+            bgTasks.withLock { $0.append(t) }
+            return ini
+        }
+        let handle = try await core.login(host: "mock", port: 3260, targetIQN: iqn, lun: 0)
+        defer {
+            Task {
+                try? await core.logout(handle)
+                for t in bgTasks.withLock({ $0 }) { t.cancel() }
+            }
+        }
+
+        let transport = PerfDextTransport()
+        let bridge = DextBridge(transport: transport, maxInFlight: 32, prefetchWindowDepth: 4, taskTimeout: .seconds(5))
+        let pumpTask = Task { _ = await bridge.run(handle: handle, core: core, publishLUN: true) }
+        let pubDl = ContinuousClock.now + .seconds(3)
+        while await bridge.lunBlockSize == 0 && ContinuousClock.now < pubDl {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+
+        // Prime adaptive 16 KiB pageFill with 2 serial 4x4K isolated page splits (far apart).
+        var tag: UInt64 = 800_000
+        for pageBase in [UInt64(100), UInt64(500)] {
+            for sub in 0 ..< UInt64(4) {
+                let t = tag; tag &+= 1
+                transport.enqueue([FetchedTask(
+                    taskTag: t,
+                    slotIndex: 0,
+                    direction: DextDirection.read,
+                    transferLength: 4096,
+                    cdb: Self.makeRead16CDB(lba: pageBase + sub, blocks: 1),
+                    cdbLength: 16
+                )])
+                await transport.waitForCompletion(tag: t)
+                #expect(transport.completedRecord(for: t)?.status == 0x00)
+            }
+        }
+
+        // Part A: QD=16 random 16 KiB pages split into 4x4 KiB IOBreaker waves (64 pages = 256 4K reads).
+        transport.resetCounters()
+        let readStart = DispatchTime.now().uptimeNanoseconds
+        let pageCount = 64
+        let qd = 16
+        for groupIdx in 0 ..< (pageCount / qd) {
+            // Deterministic pseudo-random disjoint 16 KiB-aligned page bases (stride >= 12 blocks apart).
+            let groupPages: [UInt64] = (0 ..< qd).map { i in
+                let idx = groupIdx * qd + i
+                return UInt64(((idx * 37 + 11) % 120) * 16)
+            }
+            for sub in 0 ..< UInt64(4) {
+                var batch: [FetchedTask] = []
+                batch.reserveCapacity(qd)
+                let waveFirstTag = tag
+                for i in 0 ..< qd {
+                    batch.append(FetchedTask(
+                        taskTag: tag,
+                        slotIndex: UInt64(i),
+                        direction: DextDirection.read,
+                        transferLength: 4096,
+                        cdb: Self.makeRead16CDB(lba: groupPages[i] + sub, blocks: 1),
+                        cdbLength: 16
+                    ))
+                    tag &+= 1
+                }
+                transport.enqueue(batch)
+                for i in 0 ..< qd {
+                    await transport.waitForCompletion(tag: waveFirstTag + UInt64(i))
+                    let lba = groupPages[i] + sub
+                    #expect(transport.completedRecord(for: waveFirstTag + UInt64(i))?.status == 0x00)
+                    #expect(transport.readSlot(UInt64(i), length: 4096) == Data(repeating: UInt8((lba ^ 0x5A) & 0xFF), count: 4096))
+                }
+            }
+        }
+        let readSec = max(1e-6, Double(DispatchTime.now().uptimeNanoseconds - readStart) / 1_000_000_000.0)
+        let readIOPS = Double(pageCount * 4) / readSec
+        let readStats = bridge.readAheadStats
+        print(String(format: "[DextBridgeR2Bench Rand4KReadQD16] 256 ops: %.0f IOPS (%.2f ms, hits=%llu misses=%llu)", readIOPS, readSec * 1000.0, readStats.hits, readStats.misses))
+        #expect(readStats.hits >= 180, "16 KiB pageFill should serve ~75% of 4-wave random reads from page cache (got \(readStats.hits))")
+        #expect(transport.counters().singleComplete == 0)
+
+        // Part B: QD=16 random 4 KiB FUA=1 writes (128 disjoint writes exercising PumpTaskTracker + single-member fast path).
+        let writeStart = DispatchTime.now().uptimeNanoseconds
+        let writeWaves = 8
+        var expectedWritten: [(lba: UInt64, byte: UInt8)] = []
+        expectedWritten.reserveCapacity(writeWaves * qd)
+        for wave in 0 ..< writeWaves {
+            var batch: [FetchedTask] = []
+            batch.reserveCapacity(qd)
+            let waveFirstTag = tag
+            for i in 0 ..< qd {
+                let idx = wave * qd + i
+                let lba = UInt64(1024 + ((idx * 19 + 3) % 128) * 8)
+                let val = UInt8((idx &+ 0xA1) & 0xFF)
+                expectedWritten.append((lba, val))
+                transport.writeSlot(UInt64(i), data: Data(repeating: val, count: 4096))
+                batch.append(FetchedTask(
+                    taskTag: tag,
+                    slotIndex: UInt64(i),
+                    direction: DextDirection.write,
+                    transferLength: 4096,
+                    cdb: Self.makeWrite16CDB(lba: lba, blocks: 1, fua: true),
+                    cdbLength: 16
+                ))
+                tag &+= 1
+            }
+            transport.enqueue(batch)
+            for i in 0 ..< qd {
+                await transport.waitForCompletion(tag: waveFirstTag + UInt64(i))
+                #expect(transport.completedRecord(for: waveFirstTag + UInt64(i))?.status == 0x00)
+            }
+        }
+        let writeSec = max(1e-6, Double(DispatchTime.now().uptimeNanoseconds - writeStart) / 1_000_000_000.0)
+        let writeIOPS = Double(writeWaves * qd) / writeSec
+        print(String(format: "[DextBridgeR2Bench Rand4KWriteFUAQD16] 128 ops: %.0f IOPS (%.2f ms)", writeIOPS, writeSec * 1000.0))
+        #expect(transport.counters().singleComplete == 0)
+
+        for (lba, val) in expectedWritten {
+            let persisted = await disk.read(lba: lba, blocks: 1)
+            #expect(persisted == Data(repeating: val, count: 4096))
+        }
+
+        await bridge.requestGracefulDrain()
+        _ = await pumpTask.value
+    }
+
+    // MARK: - 11. Round 2: Write-Back Coalescer Left-Prepend, Smart Eviction & Pipelined Barrier
+
+    @Test("Round 2: DextWriteBackCoalescer left-prepend, multi-chunk union, byte-vs-extent smart eviction, and pipelined SYNCHRONIZE CACHE")
+    func round2WriteBackCoalescerLeftPrependSmartEvictionAndBarrier() async throws {
+        // Part A: Descending left-prepend fast path (64 x 4 KiB descending -> 1 full 256 KiB extent).
+        let t0 = ContinuousClock.now
+        var wb = DextWriteBackCoalescer(config: DextWriteBackCoalescer.Config(
+            maxCoalesceBytes: 256 * 1024,
+            flushTargetBytes: 256 * 1024,
+            softDirtyBytes: 256 * 1024,
+            hardBudgetBytes: 512 * 1024,
+            maxInFlightWriteBackBytes: 256 * 1024,
+            maxStagedExtents: 6,
+            extentIdleFlushAge: .milliseconds(4),
+            maxExtentAge: .milliseconds(15)
+        ))
+        var expected256K = Data(count: 256 * 1024)
+        for i in stride(from: 63, through: 0, by: -1) {
+            let off = i * 4096
+            let b = UInt8((i &+ 1) & 0xFF)
+            let chunk = Data(repeating: b, count: 4096)
+            expected256K.replaceSubrange(off ..< (off + 4096), with: chunk)
+            let res = wb.stageTrackingFull(
+                offset: UInt64(off),
+                payload: chunk,
+                taskTag: UInt64(1000 + i),
+                targetID: 0,
+                lun: 0,
+                epoch: 1,
+                blockSize: 4096,
+                now: t0,
+                frontendReceivedNanos: 1
+            )
+            #expect(res.staged)
+            #expect(res.reachedTarget == (i == 0))
+        }
+        #expect(wb.stagedExtentCount == 1)
+        #expect(wb.hasFullExtent)
+        let peeled = wb.takeFullExtents(maxUnits: 1)
+        #expect(peeled.count == 1)
+        #expect(peeled[0].startOffset == 0)
+        #expect(peeled[0].data == expected256K)
+        #expect(!wb.hasFullExtent)
+        #expect(wb.isEmpty)
+
+        // Part B: Multi-chunk general union (> 256 KiB) with overlapping WAW where newer bytes win.
+        let p0 = Data(repeating: 0x11, count: 160 * 1024)
+        let p1 = Data(repeating: 0x22, count: 160 * 1024)
+        let overlap = Data(repeating: 0xEE, count: 64 * 1024) // covers 128 KiB ..< 192 KiB
+        let s0 = wb.stage(offset: 0, payload: p0, taskTag: 1, targetID: 0, lun: 0, epoch: 1, blockSize: 4096, now: t0, frontendReceivedNanos: 1)
+        let s1 = wb.stage(offset: 176 * 1024, payload: p1, taskTag: 2, targetID: 0, lun: 0, epoch: 1, blockSize: 4096, now: t0, frontendReceivedNanos: 2)
+        #expect(s0 && s1)
+        let unionRes = wb.stageTrackingFull(
+            offset: 128 * 1024,
+            payload: overlap,
+            taskTag: 3,
+            targetID: 0,
+            lun: 0,
+            epoch: 1,
+            blockSize: 4096,
+            now: t0,
+            frontendReceivedNanos: 3
+        )
+        #expect(unionRes.staged && unionRes.reachedTarget && wb.hasFullExtent)
+        let unionUnits = wb.drainAll()
+        #expect(unionUnits.count == 2)
+        #expect(unionUnits[0].data.count == 256 * 1024)
+        #expect(unionUnits[1].data.count == 80 * 1024)
+        var unionAssembled = Data()
+        unionAssembled.append(unionUnits[0].data)
+        unionAssembled.append(unionUnits[1].data)
+        var unionExpected = Data(repeating: 0x11, count: 128 * 1024)
+        unionExpected.append(Data(repeating: 0xEE, count: 64 * 1024))
+        unionExpected.append(Data(repeating: 0x22, count: 144 * 1024))
+        #expect(unionAssembled == unionExpected)
+        #expect(!wb.hasFullExtent)
+
+        // Part C: Smart byte-pressure eviction (largest-first) vs extent-count pressure (oldest-first).
+        // Stage 4 older small 4 KiB pages + 1 newer large 248 KiB extent -> 264 KiB > 256 KiB softDirtyBytes,
+        // while 5 extents <= maxStagedExtents (6). Byte-pressure eviction MUST flush the 248 KiB extent
+        // and preserve all 4 small assembling pages!
+        for i in 0 ..< 4 {
+            let staged = wb.stage(
+                offset: UInt64((100 + i * 10) * 4096),
+                payload: Data(repeating: UInt8(i + 1), count: 4096),
+                taskTag: UInt64(10 + i),
+                targetID: 0,
+                lun: 0,
+                epoch: 1,
+                blockSize: 4096,
+                now: t0,
+                frontendReceivedNanos: 10
+            )
+            #expect(staged)
+        }
+        let stagedBig = wb.stage(
+            offset: 0,
+            payload: Data(repeating: 0x77, count: 248 * 1024),
+            taskTag: 50,
+            targetID: 0,
+            lun: 0,
+            epoch: 1,
+            blockSize: 4096,
+            now: t0.advanced(by: .milliseconds(1)),
+            frontendReceivedNanos: 20
+        )
+        #expect(stagedBig)
+        let remBefore = wb.timeUntilNextIdleFlush(now: t0.advanced(by: .milliseconds(1)))
+        #expect(remBefore != nil && remBefore! > .zero)
+        let bytePressureFlushed = wb.takeExpiredOrOverflowExtents(
+            now: t0.advanced(by: .milliseconds(1)),
+            allowOverflowEviction: true
+        )
+        #expect(bytePressureFlushed.count == 1)
+        #expect(bytePressureFlushed[0].startOffset == 0 && bytePressureFlushed[0].data.count == 248 * 1024,
+                "Pure byte pressure must evict the largest extent without shattering small assembling pages")
+        #expect(wb.stagedExtentCount == 4, "All 4 small assembling pages must remain staged")
+
+        // Now exceed maxStagedExtents (6) by adding 5 more small extents -> extent-count pressure evicts oldest first!
+        for i in 0 ..< 5 {
+            let stagedExtra = wb.stage(
+                offset: UInt64((200 + i * 10) * 4096),
+                payload: Data(repeating: 0x99, count: 4096),
+                taskTag: UInt64(60 + i),
+                targetID: 0,
+                lun: 0,
+                epoch: 1,
+                blockSize: 4096,
+                now: t0.advanced(by: .milliseconds(2)),
+                frontendReceivedNanos: 30
+            )
+            #expect(stagedExtra)
+        }
+        let extentPressureFlushed = wb.takeExpiredOrOverflowExtents(
+            now: t0.advanced(by: .milliseconds(2)),
+            allowOverflowEviction: true
+        )
+        #expect(!extentPressureFlushed.isEmpty)
+        #expect(wb.stagedExtentCount <= 4, "Extent-count overflow must trim to <= 75% of maxStagedExtents")
+        #expect(wb.timeUntilNextIdleFlush(now: t0.advanced(by: .milliseconds(10))) == .zero)
+        _ = wb.drainAll()
+
+        // Part D: End-to-end 4 MiB 4-wave WCE=1 write-back + WAW + SYNCHRONIZE CACHE barrier.
+        let iqn = "iqn.2026-12.io.wangan.xvolume:r2-wb-sync"
+        let totalBlocks = 1024 // 4 MiB
+        let disk = RAMDisk(blockSize: 4096, capacityBlocks: UInt64(totalBlocks))
+        let bgTasks = OSAllocatedUnfairLock<[Task<Void, Never>]>(initialState: [])
+        let core = DaemonCore(initiatorName: "iqn.2026-12.io.wangan.xvolume:r2-wb-init") { _, _, _ in
+            let (ini, tgt, _) = GatedWireLink.pair(oneWayDelay: .microseconds(200))
+            var cfg = MockTargetConfig()
+            cfg.targetName = iqn
+            let target = MockTarget(config: cfg, disk: disk, transport: tgt)
+            let t = Task { await target.run() }
+            bgTasks.withLock { $0.append(t) }
+            return ini
+        }
+        let handle = try await core.login(host: "mock", port: 3260, targetIQN: iqn, lun: 0)
+        try await core.enableBarrierManagedWriteCache(handle)
+        defer {
+            Task {
+                try? await core.logout(handle)
+                for t in bgTasks.withLock({ $0 }) { t.cancel() }
+            }
+        }
+
+        let transport = PerfDextTransport()
+        let bridge = DextBridge(transport: transport, maxInFlight: 32, prefetchWindowDepth: 0, taskTimeout: .seconds(5))
+        let pumpTask = Task { _ = await bridge.run(handle: handle, core: core, publishLUN: true) }
+        let pubDl = ContinuousClock.now + .seconds(3)
+        while await bridge.lunBlockSize == 0 && ContinuousClock.now < pubDl {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+
+        // Pre-fill expected disk image and reusable 4 KiB pattern payloads before timing
+        // so Debug-mode array/macro overhead does not expire the 4 ms write-back idle timer.
+        var expectedDisk = [UInt8](repeating: 0, count: totalBlocks * 4096)
+        var payloads4K: [Data] = []
+        payloads4K.reserveCapacity(totalBlocks)
+        for block256 in 0 ..< 16 {
+            let baseBlock = block256 * 64
+            for page in 0 ..< 16 {
+                for wave in 0 ..< 4 {
+                    let lba = baseBlock + page * 4 + wave
+                    let bVal = UInt8(((block256 &* 17) &+ (page &* 3) &+ wave &+ 1) & 0xFF)
+                    for k in 0 ..< 4096 { expectedDisk[lba * 4096 + k] = bVal }
+                }
+            }
+        }
+        for lba in 0 ..< totalBlocks {
+            payloads4K.append(Data(repeating: expectedDisk[lba * 4096], count: 4096))
+        }
+
+        let writesBefore = try await core.telemetryReport(handle).scsiWriteCompletionLatencyMs.sampleCount
+        let wbStart = DispatchTime.now().uptimeNanoseconds
+        let firstWBTag: UInt64 = 900_000
+        var tag: UInt64 = firstWBTag
+
+        // Stream 16 x 256 KiB blocks in 4-wave 16 KiB-strided IOBreaker order (1,024 x 4 KiB tasks).
+        for block256 in 0 ..< 16 {
+            let baseBlock = block256 * 64
+            for wave in 0 ..< 4 {
+                var batch: [FetchedTask] = []
+                batch.reserveCapacity(16)
+                let waveFirstTag = tag
+                for page in 0 ..< 16 {
+                    let lba = baseBlock + page * 4 + wave
+                    transport.writeSlot(UInt64(page), data: payloads4K[lba])
+                    batch.append(FetchedTask(
+                        taskTag: tag,
+                        slotIndex: UInt64(page),
+                        direction: DextDirection.write,
+                        transferLength: 4096,
+                        cdb: Self.makeWrite16CDB(lba: UInt64(lba), blocks: 1, fua: false),
+                        cdbLength: 16
+                    ))
+                    tag &+= 1
+                }
+                transport.enqueue(batch)
+                for page in 0 ..< 16 {
+                    await transport.waitForCompletion(tag: waveFirstTag + UInt64(page))
+                }
+            }
+        }
+        // Issue WAW overwrite at LBA 10 + SYNCHRONIZE CACHE(10) barrier!
+        let wawData = Data(repeating: 0xCD, count: 4096)
+        for k in 0 ..< 4096 { expectedDisk[10 * 4096 + k] = 0xCD }
+        transport.writeSlot(30, data: wawData)
+        let wawTag = tag; tag &+= 1
+        let syncTag = tag; tag &+= 1
+        transport.enqueue([
+            FetchedTask(
+                taskTag: wawTag,
+                slotIndex: 30,
+                direction: DextDirection.write,
+                transferLength: 4096,
+                cdb: Self.makeWrite16CDB(lba: 10, blocks: 1, fua: false),
+                cdbLength: 16
+            ),
+            FetchedTask(
+                taskTag: syncTag,
+                slotIndex: 31,
+                direction: DextDirection.none,
+                transferLength: 0,
+                cdb: Self.makeSyncCache10CDB(),
+                cdbLength: 10
+            ),
+        ])
+        await transport.waitForCompletion(tag: syncTag)
+        let wbSec = max(1e-6, Double(DispatchTime.now().uptimeNanoseconds - wbStart) / 1_000_000_000.0)
+        for checkTag in firstWBTag ..< tag {
+            #expect(transport.completedRecord(for: checkTag)?.status == 0x00)
+        }
+        let wbMiBs = (Double(totalBlocks * 4096) / (1024.0 * 1024.0)) / wbSec
+        let writesAfter = try await core.telemetryReport(handle).scsiWriteCompletionLatencyMs.sampleCount
+        let backendWritePDUs = max(1, writesAfter - writesBefore)
+        print(String(format: "[DextBridgeR2Bench WB4MiBWithSync] 4 MiB + WAW + SYNC: %.1f MiB/s (1025 tasks -> %llu write PDUs, %.1fx coalescing)", wbMiBs, backendWritePDUs, 1025.0 / Double(backendWritePDUs)))
+        #expect(backendWritePDUs <= 64, "4-wave write-back coalescer must achieve >= 16x coalescing (got \(backendWritePDUs) PDUs)")
+
+        // Verify 100% byte-for-byte persistence immediately after SYNCHRONIZE CACHE.
+        for lba in 0 ..< totalBlocks {
+            let onDisk = await disk.read(lba: UInt64(lba), blocks: 1)
+            let expectedSlice = Data(expectedDisk[(lba * 4096) ..< ((lba + 1) * 4096)])
+            #expect(onDisk == expectedSlice, "Disk mismatch at LBA \(lba) after SYNCHRONIZE CACHE")
+        }
+
+        await bridge.requestGracefulDrain()
+        _ = await pumpTask.value
+    }
+
+    // MARK: - 12. Round 2: Fast Trace JSON Serializer, Single-Sort Histogram & Nonisolated DaemonCore
+
+    @Test("Round 2: IORequestTrace.encodeJSONFast parity/speedup, auto-sequence histogram quantiles, and nonisolated DaemonCore concurrent I/O")
+    func round2TelemetryFastJSONAndNonisolatedDaemonCore() async throws {
+        // Part A: Exact JSONDecoder parity across all OperationKinds & boundary values.
+        let kinds: [IORequestTrace.OperationKind] = [.read, .write, .rmw, .flush, .unmap]
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        var sampleTraces: [IORequestTrace] = []
+        for (idx, kind) in kinds.enumerated() {
+            for fua in [false, true] {
+                let t = IORequestTrace(
+                    requestID: idx == 0 ? 0 : (idx == 4 ? UInt64.max : UInt64(123_456 + idx)),
+                    entrySequence: UInt64(idx * 10 + (fua ? 2 : 1)),
+                    connectionGeneration: idx == 3 ? UInt64.max : UInt64(idx),
+                    kind: kind,
+                    byteOffset: idx == 2 ? UInt64.max : UInt64(idx * 4096),
+                    byteLength: idx == 1 ? Int.max : (idx * 4096),
+                    fua: fua,
+                    frontendReceivedNanos: 1_000_000,
+                    schedulerAdmittedNanos: idx == 0 ? 900_000 : 1_010_000,
+                    transportDispatchedNanos: 1_020_000,
+                    backendCompletedNanos: 1_050_000,
+                    frontendRepliedNanos: 1_060_000
+                )
+                sampleTraces.append(t)
+                let fastData = t.encodeJSONFast()
+                let stdData = try encoder.encode(t)
+                let decodedFast = try decoder.decode(IORequestTrace.self, from: fastData)
+                let decodedStd = try decoder.decode(IORequestTrace.self, from: stdData)
+                #expect(decodedFast == t)
+                #expect(decodedFast == decodedStd)
+            }
+        }
+
+        // Micro-benchmark 5,000 encodes: encodeJSONFast vs JSONEncoder.
+        let benchTrace = sampleTraces[2]
+        let tFastStart = DispatchTime.now().uptimeNanoseconds
+        var fastBytes = 0
+        for _ in 0 ..< 5_000 {
+            fastBytes &+= benchTrace.encodeJSONFast().count
+        }
+        let fastNs = max(1, DispatchTime.now().uptimeNanoseconds - tFastStart)
+
+        let tStdStart = DispatchTime.now().uptimeNanoseconds
+        var stdBytes = 0
+        for _ in 0 ..< 5_000 {
+            stdBytes &+= (try encoder.encode(benchTrace)).count
+        }
+        let stdNs = max(1, DispatchTime.now().uptimeNanoseconds - tStdStart)
+        let speedup = Double(stdNs) / Double(fastNs)
+        print(String(format: "[DextBridgeR2Bench TraceJSON] 5,000 encodes: fast=%.2f ms vs JSONEncoder=%.2f ms (%.1fx speedup)", Double(fastNs) / 1e6, Double(stdNs) / 1e6, speedup))
+        #expect(fastBytes > 0 && stdBytes > 0)
+        #expect(fastNs < stdNs, "encodeJSONFast() must beat Foundation JSONEncoder()")
+
+        // Part B: Single-lock *AutoSequence telemetry + single-sort histogram quantiles.
+        let rec = IOTelemetryRecorder()
+        for i in 0 ..< 256 {
+            let base: UInt64 = 10_000_000
+            let lat = UInt64((i + 1) * 10_000) // 10 us .. 2.56 ms
+            rec.recordReadAheadCacheHitAutoSequence(
+                taskTag: UInt64(i + 1),
+                offset: UInt64(i * 4096),
+                length: (i % 4 == 0) ? 16_384 : 4096,
+                connectionGeneration: 1,
+                frontendReceivedNanos: base,
+                repliedNanos: base + lat
+            )
+            rec.recordDirectOperationCompleteAutoSequence(
+                kind: .write,
+                scsiNanoseconds: lat,
+                fua: true,
+                taskTag: UInt64(1000 + i),
+                offset: UInt64(i * 4096),
+                length: 4096,
+                connectionGeneration: 1,
+                frontendReceivedNanos: base,
+                admittedNanos: base + 500,
+                dispatchedNanos: base + 1_000,
+                completedNanos: base + lat + 5_000,
+                repliedNanos: base + lat + 6_000
+            )
+        }
+        let traces = rec.recentRequestTraces()
+        #expect(traces.count == IOTelemetryRecorder.maxRetainedTraces)
+        for i in 1 ..< traces.count {
+            #expect(traces[i].entrySequence == traces[i - 1].entrySequence + 1,
+                    "AutoSequence must stay strictly monotonic without gaps")
+        }
+        #expect(traces.last?.entrySequence == 512)
+        let snap = rec.snapshot(
+            sessionID: "r2",
+            targetIQN: "iqn.test",
+            lun: 0,
+            schedulerPolicy: "direct",
+            connectionGeneration: 1,
+            writeThroughEnabled: true
+        )
+        #expect(snap.requestReadLatencyMs.sampleCount == 256)
+        #expect(snap.requestReadLatencyMs.p50Ms <= snap.requestReadLatencyMs.p95Ms)
+        #expect(snap.requestReadLatencyMs.p95Ms <= snap.requestReadLatencyMs.p99Ms)
+        #expect(snap.requestReadLatencyMs.p99Ms <= snap.requestReadLatencyMs.maxMs)
+        #expect(snap.readRequestSizes.p50Bytes <= snap.readRequestSizes.p95Bytes)
+        #expect(snap.readRequestSizes.p95Bytes <= snap.readRequestSizes.maxBytes)
+        #expect(snap.readRequestSizes.minBytes == 4096 && snap.readRequestSizes.maxBytes == 16_384)
+
+        // Part C: Nonisolated DaemonCore.readTraced / writeTraced / flushTraced concurrent correctness & logout cleanup.
+        let iqn = "iqn.2026-12.io.wangan.xvolume:r2-nonisolated-core"
+        let disk = RAMDisk(blockSize: 4096, capacityBlocks: 256)
+        let bgTasks = OSAllocatedUnfairLock<[Task<Void, Never>]>(initialState: [])
+        let core = DaemonCore(initiatorName: "iqn.2026-12.io.wangan.xvolume:r2-core-init") { _, _, _ in
+            let (ini, tgt, _) = GatedWireLink.pair(oneWayDelay: .microseconds(50))
+            var cfg = MockTargetConfig()
+            cfg.targetName = iqn
+            let target = MockTarget(config: cfg, disk: disk, transport: tgt)
+            let t = Task { await target.run() }
+            bgTasks.withLock { $0.append(t) }
+            return ini
+        }
+        let handle = try await core.login(host: "mock", port: 3260, targetIQN: iqn, lun: 0)
+        defer {
+            Task {
+                for t in bgTasks.withLock({ $0 }) { t.cancel() }
+            }
+        }
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for worker in 0 ..< 16 {
+                group.addTask {
+                    for iter in 0 ..< 4 {
+                        let block = worker * 4 + iter
+                        let off = UInt64(block * 4096)
+                        let payload = Data(repeating: UInt8((block &+ 0x21) & 0xFF), count: 4096)
+                        let wTrace = try await core.writeTraced(handle, offset: off, data: payload)
+                        #expect(wTrace.kind == .write)
+                        #expect(wTrace.byteOffset == off && wTrace.byteLength == 4096)
+                        #expect(wTrace.frontendRepliedNanos >= wTrace.frontendReceivedNanos)
+
+                        let (readData, rTrace) = try await core.readTraced(handle, offset: off, length: 4096)
+                        #expect(readData == payload)
+                        #expect(rTrace.kind == .read)
+                        #expect(rTrace.byteOffset == off && rTrace.byteLength == 4096)
+                        #expect(rTrace.frontendRepliedNanos >= rTrace.frontendReceivedNanos)
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+        let fTrace = try await core.flushTraced(handle)
+        #expect(fTrace.kind == .flush)
+        let timing = try #require(try await core.ioTiming(handle))
+        #expect(timing.peakInFlight >= 1)
+
+        try await core.logout(handle)
+        var didThrow = false
+        do {
+            _ = try await core.read(handle, offset: 0, length: 4096)
+        } catch {
+            didThrow = true
+        }
+        #expect(didThrow, "Nonisolated fastSessions must immediately reject logged-out handles")
+    }
 }

@@ -324,8 +324,7 @@ public final class XVolumeXPCService: NSObject, XVolumeDaemonProtocol, @unchecke
                     frontendReceivedNanos: recvNanos > 0 ? recvNanos : nil,
                     correlatedRequestID: reqID > 0 ? reqID : nil
                 )
-                let traceData = try? JSONEncoder().encode(trace)
-                box.value(data, traceData, nil)
+                box.value(data, trace.encodeJSONFast(), nil)
             } catch {
                 box.value(nil, nil, XVolumeError.nsError(from: error, context: "Reading"))
             }
@@ -364,8 +363,7 @@ public final class XVolumeXPCService: NSObject, XVolumeDaemonProtocol, @unchecke
                     frontendReceivedNanos: recvNanos > 0 ? recvNanos : nil,
                     correlatedRequestID: reqID > 0 ? reqID : nil
                 )
-                let traceData = try? JSONEncoder().encode(trace)
-                box.value(traceData, nil)
+                box.value(trace.encodeJSONFast(), nil)
             } catch {
                 box.value(nil, XVolumeError.nsError(from: error, context: "Writing"))
             }
@@ -398,8 +396,7 @@ public final class XVolumeXPCService: NSObject, XVolumeDaemonProtocol, @unchecke
                     frontendReceivedNanos: recvNanos > 0 ? recvNanos : nil,
                     correlatedRequestID: reqID > 0 ? reqID : nil
                 )
-                let traceData = try? JSONEncoder().encode(trace)
-                box.value(traceData, nil)
+                box.value(trace.encodeJSONFast(), nil)
             } catch {
                 box.value(nil, XVolumeError.nsError(from: error, context: "Flushing"))
             }

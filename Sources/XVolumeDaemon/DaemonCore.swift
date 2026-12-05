@@ -20,6 +20,11 @@ final class DirectSessionRuntimeState: Sendable {
         var barrierManagedWriteCache: Bool = false
         var recoveryCount: Int = 0
         var linkState: SessionLinkState = .connected
+        var inFlight: Int = 0
+        var peakInFlight: Int = 0
+        var slowOperations: Int = 0
+        var longestOperation: Duration = .zero
+        var trackWriteDirtiness: Bool = false
     }
 
     private let state: OSAllocatedUnfairLock<Values>
@@ -28,13 +33,15 @@ final class DirectSessionRuntimeState: Sendable {
         forceWriteThrough: Bool,
         maxCoalesceBytes: Int,
         transferLimitsProbed: Bool = false,
-        frontend: VolumeStorageBackend? = nil
+        frontend: VolumeStorageBackend? = nil,
+        trackWriteDirtiness: Bool = false
     ) {
         self.state = OSAllocatedUnfairLock(initialState: Values(
             forceWriteThrough: forceWriteThrough,
             maxCoalesceBytes: max(512, maxCoalesceBytes),
             transferLimitsProbed: transferLimitsProbed,
-            frontend: frontend
+            frontend: frontend,
+            trackWriteDirtiness: trackWriteDirtiness
         ))
     }
 
@@ -43,7 +50,10 @@ final class DirectSessionRuntimeState: Sendable {
     }
 
     func setBarrierManagedWriteCache(_ enabled: Bool) {
-        state.withLock { $0.barrierManagedWriteCache = enabled }
+        state.withLock { s in
+            s.barrierManagedWriteCache = enabled
+            if enabled { s.trackWriteDirtiness = false }
+        }
     }
 
     func recordSessionEvent(_ event: SessionEvent) {
@@ -135,6 +145,29 @@ final class DirectSessionRuntimeState: Sendable {
             return first
         }
     }
+
+    func beginTimedOperation() -> Int {
+        state.withLock { s in
+            let ahead = s.inFlight
+            s.inFlight += 1
+            if s.inFlight > s.peakInFlight {
+                s.peakInFlight = s.inFlight
+            }
+            return ahead
+        }
+    }
+
+    func endTimedOperation(took: Duration, slowThreshold: Duration) {
+        state.withLock { s in
+            s.inFlight = max(0, s.inFlight - 1)
+            if took > s.longestOperation {
+                s.longestOperation = took
+            }
+            if took >= slowThreshold {
+                s.slowOperations += 1
+            }
+        }
+    }
 }
 
 /// Zero-actor-hop session execution context for `DextBridge`.
@@ -151,6 +184,7 @@ public struct DirectSessionContext: Sendable {
     public let telemetry: IOTelemetryRecorder
     private let runtimeState: DirectSessionRuntimeState
     private let generationSnapshotReader: (@Sendable () -> UInt64)?
+    private let trackWriteDirtiness: Bool
 
     init(
         targetIQN: String,
@@ -165,8 +199,11 @@ public struct DirectSessionContext: Sendable {
         self.backend = backend
         self.telemetry = engine.telemetry
         self.runtimeState = runtimeState
+        self.trackWriteDirtiness = runtimeState.snapshot().trackWriteDirtiness
         if let iscsi = backend as? ISCSIBlockDevice {
             self.generationSnapshotReader = { iscsi.connectionGenerationSnapshot }
+        } else if let nvme = backend as? NVMeBlockDevice {
+            self.generationSnapshotReader = { nvme.connectionGenerationSnapshot }
         } else {
             self.generationSnapshotReader = nil
         }
@@ -220,14 +257,13 @@ public struct DirectSessionContext: Sendable {
             )
             return
         }
-        let firstSeq = runtimeState.allocateTraceSequences(count: items.count)
         let now = max(frontendReceivedNanos, DispatchTime.now().uptimeNanoseconds)
-        telemetry.recordReadAheadCacheHitBatch(
-            items: items,
-            firstEntrySequence: firstSeq,
+        telemetry.recordReadAheadCacheHitMappedAutoSequence(
+            items,
             connectionGeneration: connectionGeneration,
             frontendReceivedNanos: frontendReceivedNanos,
-            repliedNanos: now
+            repliedNanos: now,
+            project: { $0 }
         )
     }
 
@@ -238,13 +274,11 @@ public struct DirectSessionContext: Sendable {
         connectionGeneration: UInt64,
         frontendReceivedNanos: UInt64
     ) {
-        let seq = runtimeState.allocateTraceSequences(count: 1)
         let now = max(frontendReceivedNanos, DispatchTime.now().uptimeNanoseconds)
-        telemetry.recordReadAheadCacheHit(
+        telemetry.recordReadAheadCacheHitAutoSequence(
             taskTag: taskTag,
             offset: offset,
             length: length,
-            entrySequence: seq,
             connectionGeneration: connectionGeneration,
             frontendReceivedNanos: frontendReceivedNanos,
             repliedNanos: now
@@ -270,11 +304,9 @@ public struct DirectSessionContext: Sendable {
             )
             return
         }
-        let firstSeq = runtimeState.allocateTraceSequences(count: count)
         let now = max(frontendReceivedNanos, DispatchTime.now().uptimeNanoseconds)
-        telemetry.recordReadAheadCacheHitMapped(
+        telemetry.recordReadAheadCacheHitMappedAutoSequence(
             items,
-            firstEntrySequence: firstSeq,
             connectionGeneration: connectionGeneration,
             frontendReceivedNanos: frontendReceivedNanos,
             repliedNanos: now,
@@ -339,16 +371,14 @@ public struct DirectSessionContext: Sendable {
         let data = try await backend.read(offset: offset, length: length, options: readOptions)
         let completedNanos = max(dispatchedNanos, DispatchTime.now().uptimeNanoseconds)
         let gen = await resolveConnectionGeneration()
-        let seq = runtimeState.allocateTraceSequences(count: 1)
 
-        telemetry.recordDirectOperationComplete(
+        telemetry.recordDirectOperationCompleteAutoSequence(
             kind: .read,
             scsiNanoseconds: completedNanos &- dispatchedNanos,
             fua: fua,
             taskTag: taskTag,
             offset: itemOffset,
             length: itemLength,
-            entrySequence: seq,
             connectionGeneration: gen,
             frontendReceivedNanos: frontendReceivedNanos,
             admittedNanos: admittedNanos,
@@ -413,14 +443,12 @@ public struct DirectSessionContext: Sendable {
         let data = try await backend.read(offset: offset, length: length, options: readOptions)
         let completedNanos = max(dispatchedNanos, DispatchTime.now().uptimeNanoseconds)
         let gen = await resolveConnectionGeneration()
-        let firstSeq = count == 0 ? 0 : runtimeState.allocateTraceSequences(count: count)
 
-        telemetry.recordDirectOperationMappedComplete(
+        telemetry.recordDirectOperationMappedCompleteAutoSequence(
             kind: .read,
             scsiNanoseconds: completedNanos &- dispatchedNanos,
             fua: fua,
             items: items,
-            firstEntrySequence: firstSeq,
             connectionGeneration: gen,
             frontendReceivedNanos: frontendReceivedNanos,
             admittedNanos: admittedNanos,
@@ -522,17 +550,18 @@ public struct DirectSessionContext: Sendable {
         )
         try await backend.write(offset: offset, data: data, options: options)
         let completedNanos = max(dispatchedNanos, DispatchTime.now().uptimeNanoseconds)
-        let seq = runtimeState.recordWriteCompletedAndAllocateTraceSequences(count: 1)
+        if trackWriteDirtiness {
+            runtimeState.bumpWriteGeneration()
+        }
         let gen = await resolveConnectionGeneration()
 
-        telemetry.recordDirectOperationComplete(
+        telemetry.recordDirectOperationCompleteAutoSequence(
             kind: .write,
             scsiNanoseconds: completedNanos &- dispatchedNanos,
             fua: effectiveFUA,
             taskTag: taskTag,
             offset: itemOffset,
             length: itemLength,
-            entrySequence: seq,
             connectionGeneration: gen,
             frontendReceivedNanos: frontendReceivedNanos,
             admittedNanos: admittedNanos,
@@ -593,15 +622,16 @@ public struct DirectSessionContext: Sendable {
         )
         try await backend.write(offset: offset, data: data, options: options)
         let completedNanos = max(dispatchedNanos, DispatchTime.now().uptimeNanoseconds)
-        let firstSeq = runtimeState.recordWriteCompletedAndAllocateTraceSequences(count: count)
+        if trackWriteDirtiness {
+            runtimeState.bumpWriteGeneration()
+        }
         let gen = await resolveConnectionGeneration()
 
-        telemetry.recordDirectOperationMappedComplete(
+        telemetry.recordDirectOperationMappedCompleteAutoSequence(
             kind: .write,
             scsiNanoseconds: completedNanos &- dispatchedNanos,
             fua: effectiveFUA,
             items: items,
-            firstEntrySequence: firstSeq,
             connectionGeneration: gen,
             frontendReceivedNanos: frontendReceivedNanos,
             admittedNanos: admittedNanos,
@@ -633,16 +663,14 @@ public struct DirectSessionContext: Sendable {
         try await backend.flush()
         let completedNanos = max(dispatchedNanos, DispatchTime.now().uptimeNanoseconds)
         let gen = await resolveConnectionGeneration()
-        let seq = runtimeState.allocateTraceSequences(count: 1)
 
-        telemetry.recordDirectOperationComplete(
+        telemetry.recordDirectOperationCompleteAutoSequence(
             kind: .flush,
             scsiNanoseconds: completedNanos &- dispatchedNanos,
             fua: false,
             taskTag: taskTag,
             offset: 0,
             length: 0,
-            entrySequence: seq,
             connectionGeneration: gen,
             frontendReceivedNanos: frontendReceivedNanos,
             admittedNanos: admittedNanos,
@@ -719,7 +747,18 @@ public actor DaemonCore {
     /// session"), so an attach right behind a detach finds the claim still
     /// held for a moment.
     private let unitClaimWait: Duration
+    private struct FastSessionDescriptor: Sendable {
+        let engine: BlockStorageEngine
+        let targetIQN: String
+        let runtimeState: DirectSessionRuntimeState
+        let maximumWriteCommandBytes: Int?
+        let trackWriteDirtiness: Bool
+    }
+
     private var sessions: [String: SessionEntry] = [:]
+    /// Lock-mirrored session fast-path table so `read`/`write`/`flush`/`unmap`
+    /// execute `nonisolated` without hopping onto `DaemonCore`'s actor twice per I/O.
+    private nonisolated let fastSessions = OSAllocatedUnfairLock<[String: FastSessionDescriptor]>(initialState: [:])
     private var handleCounter: UInt64 = 0
     /// The iSCSI initiator name presented in every login. `nonisolated`, like
     /// `hostIdentity`, so `daemonInfo` can read it without hopping onto the
@@ -741,7 +780,7 @@ public actor DaemonCore {
     /// flight on its session when it started — whether it waited in a queue
     /// or the target was slow. A FreeBSD guest panicked when a disk command
     /// took over 10 s on a DiskImages2 volume (docs/open-questions.md item 17).
-    private let slowOperationThreshold: Duration
+    private nonisolated let slowOperationThreshold: Duration
     /// Optional explicit configuration override for the shared `BlockStorageEngine` created per session.
     private let customStorageEngineConfig: BlockStorageEngineConfig?
     /// Cross-frontend single-writer LUN claim registry (FSKit vs DriverKit).
@@ -783,6 +822,17 @@ public actor DaemonCore {
             config: BlockStorageEngineConfig(enableReadCache: false)
         )
         sessions[handle] = entry
+        let desc = FastSessionDescriptor(
+            engine: entry.engine,
+            targetIQN: entry.targetIQN,
+            runtimeState: entry.runtimeState,
+            maximumWriteCommandBytes: entry.maximumWriteCommandBytes,
+            trackWriteDirtiness: {
+                if case .interval = entry.flushPolicy { return true }
+                return false
+            }()
+        )
+        fastSessions.withLock { $0[handle] = desc }
     }
 
     /// The host NQN this daemon presents, for the app to show.
@@ -1021,10 +1071,15 @@ public actor DaemonCore {
             maxWriteBytes ?? (device as? ISCSIBlockDevice)?.maxTransferBytes ?? 262_144
         )
         let effectiveFrontend = frontend ?? (claimingUnit ? .fskit : nil)
+        let isIntervalFlush: Bool = {
+            if case .interval = durability { return true }
+            return false
+        }()
         let runtimeState = DirectSessionRuntimeState(
-            forceWriteThrough: writeThrough,
+            forceWriteThrough: durability == .writeThrough,
             maxCoalesceBytes: coalesceCap,
-            frontend: effectiveFrontend
+            frontend: effectiveFrontend,
+            trackWriteDirtiness: isIntervalFlush
         )
 
         // Route recovery events into the unified log and runtimeState;
@@ -1073,6 +1128,14 @@ public actor DaemonCore {
                                         maximumWriteCommandBytes: maxWriteBytes,
                                         runtimeState: runtimeState,
                                         claim: claim)
+        let fastDesc = FastSessionDescriptor(
+            engine: engine,
+            targetIQN: targetIQN,
+            runtimeState: runtimeState,
+            maximumWriteCommandBytes: maxWriteBytes,
+            trackWriteDirtiness: isIntervalFlush
+        )
+        fastSessions.withLock { $0[handle] = fastDesc }
         if let claim { claimedUnits[claim] = handle }
         registered = true
         if case .interval(let seconds) = durability {
@@ -1195,6 +1258,7 @@ public actor DaemonCore {
 
     public func logout(_ handle: String) async throws {
         guard let entry = sessions.removeValue(forKey: handle) else { return }
+        _ = fastSessions.withLock { $0.removeValue(forKey: handle) }
         // Released once the session is down, not before: a relaxed flush
         // policy's last SYNCHRONIZE CACHE below still belongs to this holder.
         defer {
@@ -1287,6 +1351,14 @@ public actor DaemonCore {
         entry.runtimeState.setForceWriteThrough(false)
         entry.runtimeState.setBarrierManagedWriteCache(true)
         sessions[handle] = entry
+        let updatedDesc = FastSessionDescriptor(
+            engine: entry.engine,
+            targetIQN: entry.targetIQN,
+            runtimeState: entry.runtimeState,
+            maximumWriteCommandBytes: entry.maximumWriteCommandBytes,
+            trackWriteDirtiness: false
+        )
+        fastSessions.withLock { $0[handle] = updatedDesc }
         await entry.engine.setDefaultForceUnitAccess(false)
         if let iscsi = entry.device as? ISCSIBlockDevice {
             await iscsi.setWriteThrough(false)
@@ -1310,12 +1382,19 @@ public actor DaemonCore {
         )
     }
 
-    public func read(_ handle: String, offset: UInt64, length: Int) async throws -> Data {
+    private nonisolated func fastSession(_ handle: String) throws -> FastSessionDescriptor {
+        guard let desc = fastSessions.withLock({ $0[handle] }) else {
+            throw BlockDeviceError.notReady
+        }
+        return desc
+    }
+
+    public nonisolated func read(_ handle: String, offset: UInt64, length: Int) async throws -> Data {
         let (data, _) = try await readTraced(handle, offset: offset, length: length)
         return data
     }
 
-    public func readTraced(
+    public nonisolated func readTraced(
         _ handle: String,
         offset: UInt64,
         length: Int,
@@ -1323,9 +1402,9 @@ public actor DaemonCore {
         frontendReceivedNanos: UInt64? = nil,
         correlatedRequestID: UInt64? = nil
     ) async throws -> (Data, IORequestTrace) {
-        let engine = try storageEngine(handle)
-        return try await timed(handle, "read of \(length) B at \(offset)") {
-            try await engine.readTraced(
+        let desc = try fastSession(handle)
+        return try await timedFast(desc, "read of \(length) B at \(offset)") {
+            try await desc.engine.readTraced(
                 offset: offset,
                 length: length,
                 options: options,
@@ -1335,15 +1414,15 @@ public actor DaemonCore {
         }
     }
 
-    public func write(_ handle: String, offset: UInt64, data: Data) async throws {
+    public nonisolated func write(_ handle: String, offset: UInt64, data: Data) async throws {
         _ = try await writeTraced(handle, offset: offset, data: data)
     }
 
-    public func write(_ handle: String, offset: UInt64, data: Data, options: IOPersistenceOptions) async throws {
+    public nonisolated func write(_ handle: String, offset: UInt64, data: Data, options: IOPersistenceOptions) async throws {
         _ = try await writeTraced(handle, offset: offset, data: data, options: options)
     }
 
-    public func writeTraced(
+    public nonisolated func writeTraced(
         _ handle: String,
         offset: UInt64,
         data: Data,
@@ -1351,14 +1430,14 @@ public actor DaemonCore {
         frontendReceivedNanos: UInt64? = nil,
         correlatedRequestID: UInt64? = nil
     ) async throws -> IORequestTrace {
-        let engine = try storageEngine(handle)
+        let desc = try fastSession(handle)
         var effectiveOptions = options
-        if let cap = sessions[handle]?.maximumWriteCommandBytes {
+        if let cap = desc.maximumWriteCommandBytes {
             // Only expand/hint single WRITE(16) transfer sizes when VPD 0xB0
             // has been probed and bounded by `maximumWriteCommandBytes`.
             // Baseline (`optimizeSequentialWrites == false`) sessions keep the
             // safe 256 KiB default instead of issuing unprobed 1 MiB WRITE(16)s.
-            let entryWriteThrough = (sessions[handle]?.flushPolicy ?? (writeThrough ? .writeThrough : .never)) == .writeThrough
+            let entryWriteThrough = desc.runtimeState.forceWriteThrough
             var bounded = effectiveOptions ?? IOPersistenceOptions(
                 forceUnitAccess: entryWriteThrough,
                 preferredMaxTransferBytes: (correlatedRequestID ?? 0) > 0 ? min(1_048_576, cap) : nil
@@ -1366,8 +1445,8 @@ public actor DaemonCore {
             bounded.preferredMaxTransferBytes = min(bounded.preferredMaxTransferBytes ?? cap, cap)
             effectiveOptions = bounded
         }
-        let trace = try await timed(handle, "write of \(data.count) B at \(offset)") {
-            try await engine.writeTraced(
+        let trace = try await timedFast(desc, "write of \(data.count) B at \(offset)") {
+            try await desc.engine.writeTraced(
                 offset: offset,
                 data: data,
                 options: effectiveOptions,
@@ -1375,15 +1454,17 @@ public actor DaemonCore {
                 correlatedRequestID: correlatedRequestID
             )
         }
-        sessions[handle]?.runtimeState.bumpWriteGeneration()
+        if desc.trackWriteDirtiness {
+            desc.runtimeState.bumpWriteGeneration()
+        }
         return trace
     }
 
-    public func flush(_ handle: String) async throws {
+    public nonisolated func flush(_ handle: String) async throws {
         _ = try await flushTraced(handle)
     }
 
-    public func flushTraced(
+    public nonisolated func flushTraced(
         _ handle: String,
         options: IOPersistenceOptions? = nil,
         frontendReceivedNanos: UInt64? = nil,
@@ -1393,9 +1474,9 @@ public actor DaemonCore {
         // proof of which writes it covered relative to the counter. The worst
         // case is one redundant SYNCHRONIZE CACHE on an interval session's
         // next tick, which is cheaper than reasoning about the race.
-        let engine = try storageEngine(handle)
-        return try await timed(handle, "flush") {
-            try await engine.flushTraced(
+        let desc = try fastSession(handle)
+        return try await timedFast(desc, "flush") {
+            try await desc.engine.flushTraced(
                 options: options,
                 frontendReceivedNanos: frontendReceivedNanos,
                 correlatedRequestID: correlatedRequestID
@@ -1403,27 +1484,29 @@ public actor DaemonCore {
         }
     }
 
-    public func unmap(_ handle: String, descriptors: [BlockUnmapDescriptor]) async throws {
+    public nonisolated func unmap(_ handle: String, descriptors: [BlockUnmapDescriptor]) async throws {
         _ = try await unmapTraced(handle, descriptors: descriptors)
     }
 
-    public func unmapTraced(
+    public nonisolated func unmapTraced(
         _ handle: String,
         descriptors: [BlockUnmapDescriptor],
         options: IOPersistenceOptions? = nil,
         frontendReceivedNanos: UInt64? = nil,
         correlatedRequestID: UInt64? = nil
     ) async throws -> IORequestTrace {
-        let engine = try storageEngine(handle)
-        let trace = try await timed(handle, "unmap of \(descriptors.count) descriptor(s)") {
-            try await engine.unmapTraced(
+        let desc = try fastSession(handle)
+        let trace = try await timedFast(desc, "unmap of \(descriptors.count) descriptor(s)") {
+            try await desc.engine.unmapTraced(
                 descriptors,
                 options: options,
                 frontendReceivedNanos: frontendReceivedNanos,
                 correlatedRequestID: correlatedRequestID
             )
         }
-        sessions[handle]?.runtimeState.bumpWriteGeneration()
+        if desc.trackWriteDirtiness {
+            desc.runtimeState.bumpWriteGeneration()
+        }
         return trace
     }
 
@@ -1440,6 +1523,7 @@ public actor DaemonCore {
     }
 
     private func mergedIOTiming(handle: String, entry: SessionEntry) -> IOTiming {
+        let rt = entry.runtimeState.snapshot()
         let live = buildLiveMetrics(
             handle: handle,
             entry: entry,
@@ -1453,11 +1537,38 @@ public actor DaemonCore {
             Int64(min(longestTelemetryNanos, UInt64(Int64.max)))
         )
         return IOTiming(
-            inFlight: max(entry.inFlight, live.counters.currentInFlightCommands),
-            peakInFlight: max(entry.peakInFlight, live.counters.maxInFlightCommands),
+            inFlight: max(max(entry.inFlight, rt.inFlight), live.counters.currentInFlightCommands),
+            peakInFlight: max(max(entry.peakInFlight, rt.peakInFlight), live.counters.maxInFlightCommands),
             slowOperations: live.slowOperationCount,
-            longestOperation: max(entry.longestOperation, longestTelemetryDuration)
+            longestOperation: max(max(entry.longestOperation, rt.longestOperation), longestTelemetryDuration)
         )
+    }
+
+    private nonisolated func timedFast<T: Sendable>(
+        _ desc: FastSessionDescriptor,
+        _ what: @autoclosure () -> String,
+        _ body: () async throws -> T
+    ) async throws -> T {
+        let ahead = desc.runtimeState.beginTimedOperation()
+        let startedNanos = DispatchTime.now().uptimeNanoseconds
+        var failed = false
+        defer {
+            let elapsedNanos = DispatchTime.now().uptimeNanoseconds &- startedNanos
+            let took = Duration.nanoseconds(Int64(min(elapsedNanos, UInt64(Int64.max))))
+            desc.runtimeState.endTimedOperation(took: took, slowThreshold: slowOperationThreshold)
+            if took >= slowOperationThreshold {
+                DaemonLog.error("""
+                    \(desc.targetIQN): slow \(what()): \(Self.milliseconds(took)) ms, \
+                    \(ahead) other operation(s) in flight when it started\(failed ? ", failed" : "")
+                    """)
+            }
+        }
+        do {
+            return try await body()
+        } catch {
+            failed = true
+            throw error
+        }
     }
 
     /// Run one operation, counting it in flight on its session while it runs;
@@ -1566,13 +1677,15 @@ public actor DaemonCore {
         } else {
             counters = eng
         }
-        let gen = scsi?.connectionGenerationSnapshot ?? 0
+        let gen = scsi?.connectionGenerationSnapshot
+            ?? (entry.device as? NVMeBlockDevice)?.connectionGenerationSnapshot
+            ?? 0
         let totalSlowOps = max(
-            entry.slowOperations,
+            max(entry.slowOperations, rt.slowOperations),
             Int(min(counters.slowOperationCount, UInt64(Int.max)))
         )
         let longestMs = max(
-            Self.durationMilliseconds(entry.longestOperation),
+            max(Self.durationMilliseconds(entry.longestOperation), Self.durationMilliseconds(rt.longestOperation)),
             counters.longestLatencyMs
         )
         return SessionLiveMetrics(

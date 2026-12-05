@@ -471,6 +471,105 @@ public struct IORequestTrace: Codable, Sendable, Equatable {
             ? frontendRepliedNanos &- frontendReceivedNanos
             : 0
     }
+
+    /// Zero-reflection UTF-8 JSON serializer matching `JSONEncoder().encode(self)`
+    /// for high-frequency traced XPC replies without allocating a `JSONEncoder`.
+    public func encodeJSONFast() -> Data {
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 512) { buf in
+            guard let base = buf.baseAddress else {
+                return (try? JSONEncoder().encode(self)) ?? Data()
+            }
+            var pos = 0
+
+            @inline(__always)
+            func writeASCII(_ str: StaticString) {
+                let len = str.utf8CodeUnitCount
+                if len > 0 {
+                    UnsafeMutableRawPointer(base.advanced(by: pos))
+                        .copyMemory(from: str.utf8Start, byteCount: len)
+                    pos += len
+                }
+            }
+
+            @inline(__always)
+            func writeUInt64(_ value: UInt64) {
+                if value == 0 {
+                    base[pos] = 0x30
+                    pos += 1
+                    return
+                }
+                var v = value
+                var digits: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                             UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) =
+                    (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                withUnsafeMutableBytes(of: &digits) { raw in
+                    guard let d = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    var n = 0
+                    while v > 0 {
+                        let q = v / 10
+                        let r = v &- q &* 10
+                        d[n] = UInt8(0x30 &+ r)
+                        n += 1
+                        v = q
+                    }
+                    while n > 0 {
+                        n -= 1
+                        base[pos] = d[n]
+                        pos += 1
+                    }
+                }
+            }
+
+            @inline(__always)
+            func writeInt(_ value: Int) {
+                if value < 0 {
+                    base[pos] = 0x2D // '-'
+                    pos += 1
+                    writeUInt64(UInt64(value.magnitude))
+                } else {
+                    writeUInt64(UInt64(value))
+                }
+            }
+
+            writeASCII("{\"requestID\":")
+            writeUInt64(requestID)
+            writeASCII(",\"entrySequence\":")
+            writeUInt64(entrySequence)
+            writeASCII(",\"connectionGeneration\":")
+            writeUInt64(connectionGeneration)
+            writeASCII(",\"kind\":\"")
+            switch kind {
+            case .read: writeASCII("read")
+            case .write: writeASCII("write")
+            case .rmw: writeASCII("rmw")
+            case .flush: writeASCII("flush")
+            case .unmap: writeASCII("unmap")
+            }
+            writeASCII("\",\"byteOffset\":")
+            writeUInt64(byteOffset)
+            writeASCII(",\"byteLength\":")
+            writeInt(byteLength)
+            writeASCII(",\"fua\":")
+            if fua {
+                writeASCII("true")
+            } else {
+                writeASCII("false")
+            }
+            writeASCII(",\"frontendReceivedNanos\":")
+            writeUInt64(frontendReceivedNanos)
+            writeASCII(",\"schedulerAdmittedNanos\":")
+            writeUInt64(schedulerAdmittedNanos)
+            writeASCII(",\"transportDispatchedNanos\":")
+            writeUInt64(transportDispatchedNanos)
+            writeASCII(",\"backendCompletedNanos\":")
+            writeUInt64(backendCompletedNanos)
+            writeASCII(",\"frontendRepliedNanos\":")
+            writeUInt64(frontendRepliedNanos)
+            base[pos] = 0x7D // '}'
+            pos += 1
+            return Data(bytes: base, count: pos)
+        }
+    }
 }
 
 public struct IOTelemetryReport: Codable, Sendable, Equatable {
@@ -661,9 +760,11 @@ struct FullStreamLogLinearHistogram: Sendable {
         }
     }
 
-    func quantile(_ p: Double, totalCount: Int) -> Double {
-        guard totalCount > 0, !buckets.isEmpty else { return 0 }
-        let sortedBuckets = buckets.sorted { $0.index < $1.index }
+    private static func quantileFromSorted(
+        _ sortedBuckets: [Bucket],
+        p: Double,
+        totalCount: Int
+    ) -> Double {
         if totalCount == 1 {
             return Double(sortedBuckets[0].minVal)
         }
@@ -695,6 +796,44 @@ struct FullStreamLogLinearHistogram: Sendable {
         let vHigh = valueAtRank(upperRank)
         let weight = pos - Double(lowerRank)
         return vLow * (1.0 - weight) + vHigh * weight
+    }
+
+    func quantile(_ p: Double, totalCount: Int) -> Double {
+        guard totalCount > 0, !buckets.isEmpty else { return 0 }
+        let sortedBuckets = buckets.sorted { $0.index < $1.index }
+        return Self.quantileFromSorted(sortedBuckets, p: p, totalCount: totalCount)
+    }
+
+    func quantiles4(
+        _ p1: Double,
+        _ p2: Double,
+        _ p3: Double,
+        _ p4: Double,
+        totalCount: Int
+    ) -> (Double, Double, Double, Double) {
+        guard totalCount > 0, !buckets.isEmpty else { return (0, 0, 0, 0) }
+        let sortedBuckets = buckets.sorted { $0.index < $1.index }
+        return (
+            Self.quantileFromSorted(sortedBuckets, p: p1, totalCount: totalCount),
+            Self.quantileFromSorted(sortedBuckets, p: p2, totalCount: totalCount),
+            Self.quantileFromSorted(sortedBuckets, p: p3, totalCount: totalCount),
+            Self.quantileFromSorted(sortedBuckets, p: p4, totalCount: totalCount)
+        )
+    }
+
+    func quantiles3(
+        _ p1: Double,
+        _ p2: Double,
+        _ p3: Double,
+        totalCount: Int
+    ) -> (Double, Double, Double) {
+        guard totalCount > 0, !buckets.isEmpty else { return (0, 0, 0) }
+        let sortedBuckets = buckets.sorted { $0.index < $1.index }
+        return (
+            Self.quantileFromSorted(sortedBuckets, p: p1, totalCount: totalCount),
+            Self.quantileFromSorted(sortedBuckets, p: p2, totalCount: totalCount),
+            Self.quantileFromSorted(sortedBuckets, p: p3, totalCount: totalCount)
+        )
     }
 }
 
@@ -785,13 +924,14 @@ struct BoundedNanosecondSampler: Sendable {
         func toMs(_ nanos: Double) -> Double {
             ((nanos / 1_000_000.0) * 1000.0).rounded() / 1000.0
         }
+        let (q50, q90, q95, q99) = histogram.quantiles4(0.50, 0.90, 0.95, 0.99, totalCount: totalCount)
         return LatencyDistribution(
             sampleCount: totalCount,
             minMs: toMs(Double(minNanoseconds)),
-            p50Ms: toMs(histogram.quantile(0.50, totalCount: totalCount)),
-            p90Ms: toMs(histogram.quantile(0.90, totalCount: totalCount)),
-            p95Ms: toMs(histogram.quantile(0.95, totalCount: totalCount)),
-            p99Ms: toMs(histogram.quantile(0.99, totalCount: totalCount)),
+            p50Ms: toMs(q50),
+            p90Ms: toMs(q90),
+            p95Ms: toMs(q95),
+            p99Ms: toMs(q99),
             maxMs: toMs(Double(maxNanoseconds)),
             meanMs: toMs(sumNanoseconds / Double(totalCount))
         )
@@ -883,13 +1023,14 @@ struct BoundedSizeSampler: Sendable {
             )
         }
         let mean = ((Double(totalBytes) / Double(totalCount)) * 100.0).rounded() / 100.0
+        let (q50, q95, q99) = histogram.quantiles3(0.50, 0.95, 0.99, totalCount: totalCount)
         return RequestSizeSummary(
             sampleCount: totalCount,
             totalBytes: totalBytes,
             minBytes: minBytes,
-            p50Bytes: Int(histogram.quantile(0.50, totalCount: totalCount).rounded()),
-            p95Bytes: Int(histogram.quantile(0.95, totalCount: totalCount).rounded()),
-            p99Bytes: Int(histogram.quantile(0.99, totalCount: totalCount).rounded()),
+            p50Bytes: Int(q50.rounded()),
+            p95Bytes: Int(q95.rounded()),
+            p99Bytes: Int(q99.rounded()),
             maxBytes: maxBytes,
             meanBytes: mean
         )
@@ -953,6 +1094,7 @@ public final class IOTelemetryRecorder: Sendable {
         var recentTraces: [IORequestTrace] = []
         var recentTraceWriteIndex: Int = 0
         var tracedRequestCount: UInt64 = 0
+        var nextAutoEntrySequence: UInt64 = 0
 
         init(sampleCapacity: Int) {
             self.readSizes = BoundedSizeSampler(capacity: sampleCapacity)
@@ -1195,6 +1337,35 @@ public final class IOTelemetryRecorder: Sendable {
                 seq &+= 1
                 idx = items.index(after: idx)
             }
+            return
+        }
+        if s.recentTraces.count == Self.maxRetainedTraces {
+            let mask = Self.maxRetainedTraces - 1
+            var writeIdx = s.recentTraceWriteIndex
+            var seq = firstEntrySequence
+            s.recentTraces.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                for elem in items {
+                    let item = project(elem)
+                    base[writeIdx] = IORequestTrace(
+                        requestID: item.taskTag,
+                        entrySequence: seq,
+                        connectionGeneration: connectionGeneration,
+                        kind: kind,
+                        byteOffset: item.offset,
+                        byteLength: item.length,
+                        fua: fua,
+                        frontendReceivedNanos: frontendReceivedNanos,
+                        schedulerAdmittedNanos: admittedNanos,
+                        transportDispatchedNanos: dispatchedNanos,
+                        backendCompletedNanos: completedNanos,
+                        frontendRepliedNanos: repliedNanos
+                    )
+                    writeIdx = (writeIdx &+ 1) & mask
+                    seq &+= 1
+                }
+            }
+            s.recentTraceWriteIndex = writeIdx
             return
         }
         var seq = firstEntrySequence
@@ -1633,6 +1804,193 @@ public final class IOTelemetryRecorder: Sendable {
             repliedNanos: repliedNanos,
             project: { $0 }
         )
+    }
+
+    /// Zero-allocation single-item recorder for read-ahead RAM cache hits
+    /// that allocates its monotonic `entrySequence` under the same telemetry lock.
+    public func recordReadAheadCacheHitAutoSequence(
+        taskTag: UInt64,
+        offset: UInt64,
+        length: Int,
+        connectionGeneration: UInt64,
+        frontendReceivedNanos: UInt64,
+        repliedNanos: UInt64
+    ) {
+        state.withLock { s in
+            s.nextAutoEntrySequence &+= 1
+            let entrySequence = s.nextAutoEntrySequence
+            s.cacheHitCount &+= 1
+            s.readSizes.append(length)
+            Self.recordRequestTraceLocked(
+                &s,
+                IORequestTrace(
+                    requestID: taskTag,
+                    entrySequence: entrySequence,
+                    connectionGeneration: connectionGeneration,
+                    kind: .read,
+                    byteOffset: offset,
+                    byteLength: length,
+                    fua: false,
+                    frontendReceivedNanos: frontendReceivedNanos,
+                    schedulerAdmittedNanos: repliedNanos,
+                    transportDispatchedNanos: repliedNanos,
+                    backendCompletedNanos: repliedNanos,
+                    frontendRepliedNanos: repliedNanos
+                ),
+                updateDistributions: true
+            )
+        }
+    }
+
+    /// Single-lock, zero-intermediate-allocation batch recorder for read-ahead RAM cache hits
+    /// that allocates monotonic `entrySequence` values inside the same telemetry lock.
+    public func recordReadAheadCacheHitMappedAutoSequence<C: RandomAccessCollection>(
+        _ items: C,
+        connectionGeneration: UInt64,
+        frontendReceivedNanos: UInt64,
+        repliedNanos: UInt64,
+        project: (C.Element) -> (taskTag: UInt64, offset: UInt64, length: Int)
+    ) {
+        let count = items.count
+        guard count > 0 else { return }
+        state.withLockUnchecked { s in
+            let firstSeq = s.nextAutoEntrySequence &+ 1
+            s.nextAutoEntrySequence &+= UInt64(count)
+            s.cacheHitCount &+= UInt64(count)
+            Self.recordMappedSizesLocked(&s.readSizes, items: items) { project($0).length }
+            Self.recordBatchDistributionsLocked(
+                &s,
+                kind: .read,
+                count: count,
+                frontendReceivedNanos: frontendReceivedNanos,
+                admittedNanos: repliedNanos,
+                repliedNanos: repliedNanos
+            )
+            Self.recordMappedTraceTailLocked(
+                &s,
+                items: items,
+                firstEntrySequence: firstSeq,
+                connectionGeneration: connectionGeneration,
+                kind: .read,
+                fua: false,
+                frontendReceivedNanos: frontendReceivedNanos,
+                admittedNanos: repliedNanos,
+                dispatchedNanos: repliedNanos,
+                completedNanos: repliedNanos,
+                repliedNanos: repliedNanos,
+                project: project
+            )
+        }
+    }
+
+    /// Single-lock completion recorder for a single direct operation that allocates
+    /// its monotonic `entrySequence` inside the same telemetry lock.
+    public func recordDirectOperationCompleteAutoSequence(
+        kind: SCSIOperationKind,
+        scsiNanoseconds: UInt64,
+        fua: Bool = false,
+        taskTag: UInt64,
+        offset: UInt64,
+        length: Int,
+        connectionGeneration: UInt64,
+        frontendReceivedNanos: UInt64,
+        admittedNanos: UInt64,
+        dispatchedNanos: UInt64,
+        completedNanos: UInt64,
+        repliedNanos: UInt64,
+        leaveInFlightCommands: Int = 0,
+        leaveInFlightBytes: Int = 0
+    ) {
+        let traceKind: IORequestTrace.OperationKind
+        switch kind {
+        case .read: traceKind = .read
+        case .write: traceKind = .write
+        case .flush: traceKind = .flush
+        }
+        state.withLock { s in
+            s.nextAutoEntrySequence &+= 1
+            let entrySequence = s.nextAutoEntrySequence
+            Self.recordSCSICompletionLocked(&s, kind: kind, nanoseconds: scsiNanoseconds, fua: fua)
+            Self.recordRequestTraceLocked(
+                &s,
+                IORequestTrace(
+                    requestID: taskTag,
+                    entrySequence: entrySequence,
+                    connectionGeneration: connectionGeneration,
+                    kind: traceKind,
+                    byteOffset: offset,
+                    byteLength: length,
+                    fua: fua,
+                    frontendReceivedNanos: frontendReceivedNanos,
+                    schedulerAdmittedNanos: admittedNanos,
+                    transportDispatchedNanos: dispatchedNanos,
+                    backendCompletedNanos: completedNanos,
+                    frontendRepliedNanos: repliedNanos
+                ),
+                updateDistributions: true
+            )
+            if leaveInFlightCommands > 0 || leaveInFlightBytes > 0 {
+                Self.leaveInFlightLocked(&s, commands: leaveInFlightCommands, bytes: leaveInFlightBytes)
+            }
+        }
+    }
+
+    /// Single-lock batch completion recorder for direct operations that allocates
+    /// monotonic `entrySequence` values inside the same telemetry lock.
+    public func recordDirectOperationMappedCompleteAutoSequence<C: RandomAccessCollection>(
+        kind: SCSIOperationKind,
+        scsiNanoseconds: UInt64,
+        fua: Bool = false,
+        items: C,
+        connectionGeneration: UInt64,
+        frontendReceivedNanos: UInt64,
+        admittedNanos: UInt64,
+        dispatchedNanos: UInt64,
+        completedNanos: UInt64,
+        repliedNanos: UInt64,
+        leaveInFlightCommands: Int = 0,
+        leaveInFlightBytes: Int = 0,
+        project: (C.Element) -> (taskTag: UInt64, offset: UInt64, length: Int)
+    ) {
+        let traceKind: IORequestTrace.OperationKind
+        switch kind {
+        case .read: traceKind = .read
+        case .write: traceKind = .write
+        case .flush: traceKind = .flush
+        }
+        let count = items.count
+        state.withLockUnchecked { s in
+            Self.recordSCSICompletionLocked(&s, kind: kind, nanoseconds: scsiNanoseconds, fua: fua)
+            if count > 0 {
+                let firstSeq = s.nextAutoEntrySequence &+ 1
+                s.nextAutoEntrySequence &+= UInt64(count)
+                Self.recordBatchDistributionsLocked(
+                    &s,
+                    kind: traceKind,
+                    count: count,
+                    frontendReceivedNanos: frontendReceivedNanos,
+                    admittedNanos: admittedNanos,
+                    repliedNanos: repliedNanos
+                )
+                Self.recordMappedTraceTailLocked(
+                    &s,
+                    items: items,
+                    firstEntrySequence: firstSeq,
+                    connectionGeneration: connectionGeneration,
+                    kind: traceKind,
+                    fua: fua,
+                    frontendReceivedNanos: frontendReceivedNanos,
+                    admittedNanos: admittedNanos,
+                    dispatchedNanos: dispatchedNanos,
+                    completedNanos: completedNanos,
+                    repliedNanos: repliedNanos,
+                    project: project
+                )
+            }
+            if leaveInFlightCommands > 0 || leaveInFlightBytes > 0 {
+                Self.leaveInFlightLocked(&s, commands: leaveInFlightCommands, bytes: leaveInFlightBytes)
+            }
+        }
     }
 
     /// Returns the most recent `<= 64` traced requests in chronological order.
