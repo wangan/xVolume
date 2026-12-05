@@ -592,4 +592,66 @@ struct FSKitPerfRegressionTests {
         }
         backing.shutdownAsync(reason: POSIXError(.ECANCELED))
     }
+
+    @Test("R2: Sync read/write/flush XPC timeouts do not double-count consecutiveTimeouts (2 survive, 3rd trips death latch)")
+    func r2SyncTimeoutsDoNotDoubleCountDeathLatch() throws {
+        func verifyThreeTimeouts(
+            label: String,
+            op: (DaemonStore, Int) throws -> Void
+        ) throws {
+            let daemon = AsyncFakeDaemon(byteCount: 65536)
+            let store = DaemonStore(
+                daemon: daemon,
+                session: "s-r2-timeout-\(label)",
+                blockSize: 4096,
+                byteCount: 65536,
+                ramCacheBytes: 0,
+                callTimeout: 0.05,
+                flushQueueTimeout: 2.0
+            )
+            defer {
+                daemon.releaseHeldReply()
+                store.shutdownAsync(reason: POSIXError(.ECANCELED))
+            }
+
+            // 1st and 2nd consecutive XPC timeouts must return ETIMEDOUT and NOT kill the volume.
+            for attempt in 1 ... 2 {
+                daemon.holdNextReply = true
+                do {
+                    try op(store, attempt)
+                    Issue.record("\(label) attempt \(attempt) unexpectedly succeeded")
+                } catch let err as POSIXError {
+                    #expect(err.code == .ETIMEDOUT, "\(label) attempt \(attempt) expected ETIMEDOUT, got \(err.code)")
+                }
+                #expect(!store.hasFailed, "\(label) tripped death latch prematurely on timeout #\(attempt)")
+                daemon.releaseHeldReply()
+            }
+
+            // 3rd consecutive XPC timeout must trip timeoutsBeforeDead (3) -> EIO and hasFailed == true.
+            daemon.holdNextReply = true
+            do {
+                try op(store, 3)
+                Issue.record("\(label) attempt 3 unexpectedly succeeded")
+            } catch let err as POSIXError {
+                #expect(err.code == .EIO, "\(label) attempt 3 expected EIO, got \(err.code)")
+            }
+            #expect(store.hasFailed, "\(label) did not trip death latch on 3rd consecutive timeout")
+            daemon.releaseHeldReply()
+        }
+
+        try verifyThreeTimeouts(label: "sync-read") { store, attempt in
+            var buf = [UInt8](repeating: 0, count: 4096)
+            _ = try buf.withUnsafeMutableBytes { raw in
+                try store.read(into: raw, at: UInt64((attempt - 1) * 4096), length: 4096)
+            }
+        }
+
+        try verifyThreeTimeouts(label: "sync-write") { store, attempt in
+            _ = try store.write(Data(repeating: UInt8(attempt), count: 4096), at: UInt64((attempt - 1) * 4096))
+        }
+
+        try verifyThreeTimeouts(label: "sync-flush") { store, _ in
+            try store.flush()
+        }
+    }
 }

@@ -1932,11 +1932,15 @@ xVolumeDext::FetchPendingTaskBatch(void * outItems, uint32_t maxItems)
         __atomic_store_n(&ivars->consumerInRing, 0u, __ATOMIC_RELEASE);
 
         // Cold fallback while ringMaintenance != 0: serialize under parkedLock.
+        // Use __ATOMIC_ACQUIRE on parkedTail because LeaveRingMaintenance may
+        // drop ringMaintenance -> 0 and release parkedLock before we acquire it,
+        // allowing ParkTaskForDaemonImpl to publish new entries via its lock-free
+        // fast path (__ATOMIC_RELEASE on parkedTail) concurrently with us.
         ParkedRingEntry popped[kXVolumeBatchMaxItems];
         uint32_t poppedCount = 0;
         AcquireGeometryLock(&ivars->parkedLock);
-        const uint64_t head = __atomic_load_n(&ivars->parkedHead, __ATOMIC_RELAXED);
-        const uint64_t tail = __atomic_load_n(&ivars->parkedTail, __ATOMIC_RELAXED);
+        const uint64_t head = __atomic_load_n(&ivars->parkedHead, __ATOMIC_ACQUIRE);
+        const uint64_t tail = __atomic_load_n(&ivars->parkedTail, __ATOMIC_ACQUIRE);
         uint64_t avail = (head < tail) ? (tail - head) : 0ull;
         if (avail > want) avail = want;
         poppedCount = (uint32_t)avail;
@@ -2914,8 +2918,8 @@ ParkTaskForDaemonImpl(xVolumeDext * ctrl,
     if (__builtin_expect(!pushedFast, 0)) {
         EnterRingMaintenance(ivars);
         if (SlotLoad(t) == MakeSlotWord(slotGen, kSlotParked)) {
-            uint64_t head = __atomic_load_n(&ivars->parkedHead, __ATOMIC_RELAXED);
-            uint64_t tail = __atomic_load_n(&ivars->parkedTail, __ATOMIC_RELAXED);
+            uint64_t head = __atomic_load_n(&ivars->parkedHead, __ATOMIC_ACQUIRE);
+            uint64_t tail = __atomic_load_n(&ivars->parkedTail, __ATOMIC_ACQUIRE);
             if ((tail - head) >= kParkedRingCapacity) {
                 // Compact stale (aborted / watchdog-failed) entries in place before
                 // appending. At most 255 other slots can currently be in kSlotParked,

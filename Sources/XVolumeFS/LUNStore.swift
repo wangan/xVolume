@@ -1253,12 +1253,15 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
     /// and `flush`: admits on the uncontended fast path without allocating a
     /// completion closure, `OSAllocatedUnfairLock<Bool>` box, or `DispatchSemaphore`,
     /// falling back to `enterSync` only when queued behind conflicting/saturated work.
+    /// `onAdmissionTimeout` is invoked ONLY if `enterSync` itself times out waiting
+    /// for admission — never for `POSIXError(.ETIMEDOUT)` thrown by `body`.
     func withSyncSlot<R>(
         range: LBARange?,
         isWriteLike: Bool,
         isFlush: Bool,
         inFlightBytes: Int,
         timeout: TimeInterval? = nil,
+        onAdmissionTimeout: (() -> any Error)? = nil,
         _ body: () throws -> R
     ) throws -> R {
         let effectiveLimit = isWriteLike ? maxInFlightWriteBytes : maxInFlightBytes
@@ -1310,13 +1313,18 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
         }
         lock.unlock()
 
-        let finishSlot = try enterSync(
-            range: range,
-            isWriteLike: isWriteLike,
-            isFlush: isFlush,
-            inFlightBytes: inFlightBytes,
-            timeout: timeout
-        )
+        let finishSlot: @Sendable () -> Void
+        do {
+            finishSlot = try enterSync(
+                range: range,
+                isWriteLike: isWriteLike,
+                isFlush: isFlush,
+                inFlightBytes: inFlightBytes,
+                timeout: timeout
+            )
+        } catch let error as POSIXError where error.code == .ETIMEDOUT {
+            throw onAdmissionTimeout?() ?? error
+        }
         defer { finishSlot() }
         return try body()
     }
@@ -3047,18 +3055,15 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
         try checkAlive()
         guard let plan = aligner.plan(offset: offset, length: min(length, buffer.count)) else { return 0 }
         let lbaRange = lbaRange(alignedOffset: plan.alignedOffset, alignedLength: plan.alignedLength)
-        do {
-            return try asyncCoordinator.withSyncSlot(
-                range: lbaRange,
-                isWriteLike: false,
-                isFlush: false,
-                inFlightBytes: plan.alignedLength,
-                timeout: flushQueueTimeout
-            ) {
-                try readCoreInto(buffer: buffer, plan: plan, offset: offset, length: length)
-            }
-        } catch let error as POSIXError where error.code == .ETIMEDOUT {
-            throw recordTimeout()
+        return try asyncCoordinator.withSyncSlot(
+            range: lbaRange,
+            isWriteLike: false,
+            isFlush: false,
+            inFlightBytes: plan.alignedLength,
+            timeout: flushQueueTimeout,
+            onAdmissionTimeout: { self.recordTimeout() }
+        ) {
+            try readCoreInto(buffer: buffer, plan: plan, offset: offset, length: length)
         }
     }
 
@@ -3320,94 +3325,88 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
         // Acquire the unified range-ordered coordinator slot FIRST so sync writes,
         // overlapping `readAsync`/`read`, `writeAsync`, and `flush`/`flushAsync`
         // strictly share a single FIFO ordering and flush barrier.
-        let lbaRange = LBARange(
-            startLBA: plan.alignedOffset / blockSize,
-            blockCount: UInt32(UInt64(plan.alignedLength) / blockSize)
-        )
+        let lbaRange = lbaRange(alignedOffset: plan.alignedOffset, alignedLength: plan.alignedLength)
         let started = Self.now()
-        do {
-            return try asyncCoordinator.withSyncSlot(
-                range: lbaRange,
-                isWriteLike: true,
-                isFlush: false,
-                inFlightBytes: plan.alignedLength,
-                timeout: flushQueueTimeout
-            ) {
-                var lockedAt = Self.now()
-                if !isBoundedRangeOrdered {
-                    // In `.standard` mode, keep sync writes serialized under `ioLock`
-                    // after coordinator admission.
-                    ioLock.lock()
-                    lockedAt = Self.now()
-                }
-                defer {
-                    if !isBoundedRangeOrdered { ioLock.unlock() }
-                }
-                telemetry.recordLockWait(nanoseconds: lockedAt &- started)
+        return try asyncCoordinator.withSyncSlot(
+            range: lbaRange,
+            isWriteLike: true,
+            isFlush: false,
+            inFlightBytes: plan.alignedLength,
+            timeout: flushQueueTimeout,
+            onAdmissionTimeout: { self.recordTimeout() }
+        ) {
+            var lockedAt = Self.now()
+            if !isBoundedRangeOrdered {
+                // In `.standard` mode, keep sync writes serialized under `ioLock`
+                // after coordinator admission.
+                ioLock.lock()
+                lockedAt = Self.now()
+            }
+            defer {
+                if !isBoundedRangeOrdered { ioLock.unlock() }
+            }
+            telemetry.recordLockWait(nanoseconds: lockedAt &- started)
 
-                // Writes go through the cache in three acts. `willWrite` (before the
-                // device write): arms the write generation against a racing miss
-                // fetch and drops overlapping in-flight speculation. `didWrite`
-                // (after the acknowledgement): patches acknowledged bytes into cached
-                // chunks so write-then-read-back stays a hit. `writeFailed`: what
-                // reached the media is unknowable, so the overlap is dropped. The
-                // range is the RMW-widened one throughout. The RMW branch reads via
-                // `rawRead`, never the cache, so it cannot pick up a stale edge block.
-                cache.willWrite(offset: plan.alignedOffset, length: plan.alignedLength)
-                diskTier?.beginWrite(offset: plan.alignedOffset, length: plan.alignedLength)
-                var daemonNanos: UInt64 = 0
-                do {
+            // Writes go through the cache in three acts. `willWrite` (before the
+            // device write): arms the write generation against a racing miss
+            // fetch and drops overlapping in-flight speculation. `didWrite`
+            // (after the acknowledgement): patches acknowledged bytes into cached
+            // chunks so write-then-read-back stays a hit. `writeFailed`: what
+            // reached the media is unknowable, so the overlap is dropped. The
+            // range is the RMW-widened one throughout. The RMW branch reads via
+            // `rawRead`, never the cache, so it cannot pick up a stale edge block.
+            cache.willWrite(offset: plan.alignedOffset, length: plan.alignedLength)
+            diskTier?.beginWrite(offset: plan.alignedOffset, length: plan.alignedLength)
+            var daemonNanos: UInt64 = 0
+            do {
+                guard connectionGeneration == entryGen else {
+                    throw IOSchedulerError.staleConnectionGeneration(
+                        expected: entryGen,
+                        actual: connectionGeneration
+                    )
+                }
+                if plan.isExact {
+                    let t = Self.now()
+                    defer { daemonNanos &+= Self.now() &- t }
+                    try rawWrite(offset: plan.alignedOffset, data: payload)
                     guard connectionGeneration == entryGen else {
                         throw IOSchedulerError.staleConnectionGeneration(
                             expected: entryGen,
                             actual: connectionGeneration
                         )
                     }
-                    if plan.isExact {
-                        let t = Self.now()
-                        defer { daemonNanos &+= Self.now() &- t }
-                        try rawWrite(offset: plan.alignedOffset, data: payload)
-                        guard connectionGeneration == entryGen else {
-                            throw IOSchedulerError.staleConnectionGeneration(
-                                expected: entryGen,
-                                actual: connectionGeneration
-                            )
-                        }
-                        cache.didWrite(payload, at: plan.alignedOffset)
-                    } else {
-                        // Read-modify-write the partial edge blocks.
-                        let t = Self.now()
-                        defer { daemonNanos &+= Self.now() &- t }
-                        var block = try rawRead(offset: plan.alignedOffset, length: plan.alignedLength)
-                        Self.copySubrangeInPlace(payload, into: &block, at: plan.skip, count: plan.count)
-                        try rawWrite(offset: plan.alignedOffset, data: block)
-                        guard connectionGeneration == entryGen else {
-                            throw IOSchedulerError.staleConnectionGeneration(
-                                expected: entryGen,
-                                actual: connectionGeneration
-                            )
-                        }
-                        cache.didWrite(block, at: plan.alignedOffset)
+                    cache.didWrite(payload, at: plan.alignedOffset)
+                } else {
+                    // Read-modify-write the partial edge blocks.
+                    let t = Self.now()
+                    defer { daemonNanos &+= Self.now() &- t }
+                    var block = try rawRead(offset: plan.alignedOffset, length: plan.alignedLength)
+                    Self.copySubrangeInPlace(payload, into: &block, at: plan.skip, count: plan.count)
+                    try rawWrite(offset: plan.alignedOffset, data: block)
+                    guard connectionGeneration == entryGen else {
+                        throw IOSchedulerError.staleConnectionGeneration(
+                            expected: entryGen,
+                            actual: connectionGeneration
+                        )
                     }
-                    diskTier?.endWrite(offset: plan.alignedOffset, length: plan.alignedLength)
-                } catch {
-                    cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
-                    telemetry.recordCacheInvalidation()
-                    diskTier?.endWrite(offset: plan.alignedOffset, length: plan.alignedLength)
-                    recordWrite(offset: offset, length: plan.count, started: started, lockedAt: lockedAt,
-                                daemonNanos: daemonNanos, rmw: !plan.isExact, failed: true)
-                    throw error
+                    cache.didWrite(block, at: plan.alignedOffset)
                 }
-                telemetry.recordRequestCompletion(kind: .write, nanoseconds: Self.now() &- started)
+                diskTier?.endWrite(offset: plan.alignedOffset, length: plan.alignedLength)
+            } catch {
+                cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
+                telemetry.recordCacheInvalidation()
+                diskTier?.endWrite(offset: plan.alignedOffset, length: plan.alignedLength)
                 recordWrite(offset: offset, length: plan.count, started: started, lockedAt: lockedAt,
-                            daemonNanos: daemonNanos, rmw: !plan.isExact, failed: false, countWrite: true)
-
-                // rmw=true: this write cost an extra round trip for the edge blocks.
-                trace("write off=\(offset) len=\(plan.count) rmw=\(!plan.isExact)")
-                return plan.count
+                            daemonNanos: daemonNanos, rmw: !plan.isExact, failed: true)
+                throw error
             }
-        } catch let error as POSIXError where error.code == .ETIMEDOUT {
-            throw recordTimeout()
+            telemetry.recordRequestCompletion(kind: .write, nanoseconds: Self.now() &- started)
+            recordWrite(offset: offset, length: plan.count, started: started, lockedAt: lockedAt,
+                        daemonNanos: daemonNanos, rmw: !plan.isExact, failed: false, countWrite: true)
+
+            // rmw=true: this write cost an extra round trip for the edge blocks.
+            trace("write off=\(offset) len=\(plan.count) rmw=\(!plan.isExact)")
+            return plan.count
         }
     }
 
@@ -3796,42 +3795,39 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
     /// is why the target should also be configured write-through.
     public func flush() throws {
         try checkAlive()
-        do {
-            try asyncCoordinator.withSyncSlot(
-                range: nil,
-                isWriteLike: false,
-                isFlush: true,
-                inFlightBytes: 0,
-                timeout: flushQueueTimeout
-            ) {
-                if !isBoundedRangeOrdered {
-                    ioLock.lock()
-                }
-                defer {
-                    if !isBoundedRangeOrdered { ioLock.unlock() }
-                }
-                let started = Self.now()
-                defer {
-                    let took = Self.now() &- started
-                    telemetry.recordXPCDuration(nanoseconds: took)
-                    telemetry.recordSCSICompletion(kind: .flush, nanoseconds: took)
-                    if took >= slowIONanos {
-                        fsLog.error("slow flush: \(Self.ms(took), privacy: .public) ms in the daemon")
-                    }
-                }
-                let _: Void = try daemonCallValue { proxy, done in
-                    proxy.flush(session: self.session) { e in
-                        if let e {
-                            done(.failure(e))
-                        } else {
-                            done(.success(()))
-                        }
-                    }
-                }
-                lock.lock(); flushCount += 1; lock.unlock()
+        try asyncCoordinator.withSyncSlot(
+            range: nil,
+            isWriteLike: false,
+            isFlush: true,
+            inFlightBytes: 0,
+            timeout: flushQueueTimeout,
+            onAdmissionTimeout: { self.recordTimeout() }
+        ) {
+            if !isBoundedRangeOrdered {
+                ioLock.lock()
             }
-        } catch let error as POSIXError where error.code == .ETIMEDOUT {
-            throw recordTimeout()
+            defer {
+                if !isBoundedRangeOrdered { ioLock.unlock() }
+            }
+            let started = Self.now()
+            defer {
+                let took = Self.now() &- started
+                telemetry.recordXPCDuration(nanoseconds: took)
+                telemetry.recordSCSICompletion(kind: .flush, nanoseconds: took)
+                if took >= slowIONanos {
+                    fsLog.error("slow flush: \(Self.ms(took), privacy: .public) ms in the daemon")
+                }
+            }
+            let _: Void = try daemonCallValue { proxy, done in
+                proxy.flush(session: self.session) { e in
+                    if let e {
+                        done(.failure(e))
+                    } else {
+                        done(.success(()))
+                    }
+                }
+            }
+            lock.lock(); flushCount += 1; lock.unlock()
         }
     }
 
