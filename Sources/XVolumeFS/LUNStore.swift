@@ -9,6 +9,7 @@
 //
 
 import Foundation
+import Synchronization
 import XVolumeCore
 import os
 
@@ -42,10 +43,10 @@ public func trace(_ message: @autoclosure () -> String) {
 /// callback is invoked at most once across normal completion, timeout,
 /// cancellation, disconnect, late replies, and volume teardown.
 public final class ReplyOnceGuard<Value>: @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock()
+    private let _fired = Atomic<Bool>(false)
+    private let _fireCount = Atomic<Int>(0)
+    private let _duplicateDropCount = Atomic<Int>(0)
     private var handler: ((Result<Value, any Error>) -> Void)?
-    private var _fireCount: Int = 0
-    private var _duplicateDropCount: Int = 0
 
     public init(_ handler: @escaping (Result<Value, any Error>) -> Void) {
         self.handler = handler
@@ -53,32 +54,27 @@ public final class ReplyOnceGuard<Value>: @unchecked Sendable {
 
     @discardableResult
     public func complete(_ result: Result<Value, any Error>) -> Bool {
-        lock.lock()
-        guard let cb = handler else {
-            _duplicateDropCount += 1
-            lock.unlock()
+        guard !_fired.exchange(true, ordering: .acquiringAndReleasing) else {
+            _ = _duplicateDropCount.wrappingAdd(1, ordering: .relaxed)
             return false
         }
+        let cb = handler
         handler = nil
-        _fireCount += 1
-        lock.unlock()
-        cb(result)
+        _fireCount.store(1, ordering: .releasing)
+        cb?(result)
         return true
     }
 
     public var fireCount: Int {
-        lock.lock(); defer { lock.unlock() }
-        return _fireCount
+        _fireCount.load(ordering: .acquiring)
     }
 
     public var duplicateDropCount: Int {
-        lock.lock(); defer { lock.unlock() }
-        return _duplicateDropCount
+        _duplicateDropCount.load(ordering: .relaxed)
     }
 
     public var hasFired: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return _fireCount > 0
+        _fired.load(ordering: .acquiring)
     }
 }
 
@@ -260,7 +256,8 @@ public final class BackingStore: LUNStore, @unchecked Sendable {
     /// DaemonStore measures the real block size at login.
     public let blockSize: UInt64
     private let fd: Int32
-    private let lock = NSLock()
+    private let statsLock = OSAllocatedUnfairLock()
+    private let syncWriteLock = OSAllocatedUnfairLock()
     public let byteCount: UInt64
 
     /// Call accounting: proves whether I/O reaches this extension at all.
@@ -273,7 +270,7 @@ public final class BackingStore: LUNStore, @unchecked Sendable {
     private(set) var maxIOSize = 0
 
     public var summary: String {
-        lock.lock(); defer { lock.unlock() }
+        statsLock.lock(); defer { statsLock.unlock() }
         return snapshotLocked()
     }
 
@@ -320,37 +317,50 @@ public final class BackingStore: LUNStore, @unchecked Sendable {
     public func read(into buffer: UnsafeMutableRawBufferPointer, at offset: UInt64, length: Int) throws -> Int {
         guard offset < byteCount else { return 0 }
         let clamped = min(Int(byteCount - offset), length)
-        lock.lock(); defer { lock.unlock() }
+        // `pread` is positional and thread-safe; execute outside statsLock so
+        // concurrent reads run in parallel without serializing on counters.
         let n = pread(fd, buffer.baseAddress, clamped, off_t(offset))
         guard n >= 0 else { throw POSIXError(.EIO) }
-        if readCount == 0 { fsLog.log("FIRST READ off=\(offset) len=\(clamped)") }
+        statsLock.lock()
+        let firstRead = (readCount == 0)
         readCount += 1
         readBytes += UInt64(n)
         maxIOSize = max(maxIOSize, clamped)
-        if let snap = periodicLogLocked() { fsLog.log("io: \(snap, privacy: .public)") }
+        let snap = periodicLogLocked()
+        statsLock.unlock()
+        if firstRead { fsLog.log("FIRST READ off=\(offset) len=\(clamped)") }
+        if let snap { fsLog.log("io: \(snap, privacy: .public)") }
         return n
     }
 
-    public func write(_ data: Data, at offset: UInt64) throws -> Int {
+    private func writeRaw(_ data: Data, at offset: UInt64) throws -> Int {
         guard offset < byteCount else { throw POSIXError(.ENOSPC) }
         let clamped = min(Int(byteCount - offset), data.count)
-        lock.lock(); defer { lock.unlock() }
         let n = data.withUnsafeBytes { raw in
             pwrite(fd, raw.baseAddress, clamped, off_t(offset))
         }
         guard n >= 0 else { throw POSIXError(.EIO) }
-        if writeCount == 0 { fsLog.log("FIRST WRITE off=\(offset) len=\(clamped)") }
+        statsLock.lock()
+        let firstWrite = (writeCount == 0)
         writeCount += 1
         writeBytes += UInt64(n)
         maxIOSize = max(maxIOSize, clamped)
-        if let snap = periodicLogLocked() { fsLog.log("io: \(snap, privacy: .public)") }
+        let snap = periodicLogLocked()
+        statsLock.unlock()
+        if firstWrite { fsLog.log("FIRST WRITE off=\(offset) len=\(clamped)") }
+        if let snap { fsLog.log("io: \(snap, privacy: .public)") }
         return n
     }
 
+    public func write(_ data: Data, at offset: UInt64) throws -> Int {
+        syncWriteLock.lock(); defer { syncWriteLock.unlock() }
+        return try writeRaw(data, at: offset)
+    }
+
     public func flush() throws {
-        lock.lock()
+        statsLock.lock()
         flushCount += 1
-        lock.unlock()
+        statsLock.unlock()
         guard fcntl(fd, F_FULLFSYNC) == 0 else { throw POSIXError(.EIO) }
     }
 
@@ -475,7 +485,9 @@ public final class BackingStore: LUNStore, @unchecked Sendable {
                     return
                 }
                 do {
-                    let n = try self.write(data, at: offset)
+                    // Range ordering for overlapping writes is enforced by asyncCoordinator;
+                    // non-overlapping writes issue `pwrite` concurrently without serializing.
+                    let n = try self.writeRaw(data, at: offset)
                     finishSlot()
                     once.complete(.success(n))
                 } catch {
@@ -525,19 +537,61 @@ public final class BackingStore: LUNStore, @unchecked Sendable {
 
 // MARK: - Daemon-backed store (FSKit XPC path)
 
-/// Daemon round-trip time spent by the calling thread since the last reset,
-/// so a read can say how much of its time was the daemon's and how much was
-/// waiting in the chunk cache. The cache's miss path calls `rawRead`
-/// synchronously on the reader's thread, which is what makes a thread-local
-/// the right scope; speculative fetches run elsewhere and are not counted.
+/// Per-thread daemon round-trip duration and synchronous cache-miss flag packed
+/// into a single POSIX `pthread_key_t` word (bit 63 = `didFetchSync`, bits 0..62
+/// = `nanos`). On cache hits the slot stays `nil`, so `reset()` skips writing
+/// completely and reads cost a single `pthread_getspecific` with zero Obj-C
+/// `threadDictionary` / `NSNumber` boxing or heap allocation.
 private enum DaemonTimeOnThisThread {
-    private static let key = "io.wangan.xvolume.daemonNanos"
-    static func reset() { Thread.current.threadDictionary.removeObject(forKey: key) }
-    static func add(_ nanos: UInt64) {
-        let dict = Thread.current.threadDictionary
-        dict[key] = NSNumber(value: ((dict[key] as? NSNumber)?.uint64Value ?? 0) &+ nanos)
+    private static let didFetchBit: UInt64 = 1 << 63
+    private static let nanosMask: UInt64 = ~didFetchBit
+    private static let stateKey: pthread_key_t = {
+        var k: pthread_key_t = 0
+        let rc = pthread_key_create(&k, nil)
+        precondition(rc == 0, "pthread_key_create(stateKey) failed: \(rc)")
+        return k
+    }()
+
+    @inline(__always)
+    static func reset() {
+        if pthread_getspecific(stateKey) != nil {
+            pthread_setspecific(stateKey, nil)
+        }
     }
-    static var value: UInt64 { (Thread.current.threadDictionary[key] as? NSNumber)?.uint64Value ?? 0 }
+
+    @inline(__always)
+    static func add(_ nanos: UInt64) {
+        guard nanos != 0 else { return }
+        let raw = UInt64(UInt(bitPattern: pthread_getspecific(stateKey)))
+        let flag = raw & didFetchBit
+        let cur = raw & nanosMask
+        let next = min(nanosMask, cur &+ nanos)
+        let packed = flag | next
+        pthread_setspecific(stateKey, UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: packed)))
+    }
+
+    @inline(__always)
+    static func markFetchSync() {
+        let raw = UInt64(UInt(bitPattern: pthread_getspecific(stateKey)))
+        let packed = raw | didFetchBit
+        pthread_setspecific(stateKey, UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: packed)))
+    }
+
+    @inline(__always)
+    static var didFetchSync: Bool {
+        (UInt64(UInt(bitPattern: pthread_getspecific(stateKey))) & didFetchBit) != 0
+    }
+
+    @inline(__always)
+    static var value: UInt64 {
+        UInt64(UInt(bitPattern: pthread_getspecific(stateKey))) & nanosMask
+    }
+
+    @inline(__always)
+    static func snapshot() -> (nanos: UInt64, didFetchSync: Bool) {
+        let raw = UInt64(UInt(bitPattern: pthread_getspecific(stateKey)))
+        return (raw & nanosMask, (raw & didFetchBit) != 0)
+    }
 }
 
 /// Carries a value across a queue hop the surrounding code already makes
@@ -724,10 +778,10 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
         let isFlush: Bool
         let inFlightBytes: Int
         var bufferedBytes: Int
-        let onCancel: @Sendable (any Error) -> Void
+        let onCancel: (@Sendable (any Error) -> Void)?
     }
 
-    private let cond = NSCondition()
+    private let lock = OSAllocatedUnfairLock()
     public let maxInFlightRequests: Int
     public let maxInFlightWriteRequests: Int
     public let maxInFlightReadRequests: Int
@@ -741,7 +795,11 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
     private var nextEntrySequence: UInt64 = 1
     private var queue: [QueuedEntry] = []
     private var queueHead: Int = 0
-    private var active: [UInt64: ActiveEntry] = [:]
+    /// Packed active entries for zero-hash O(1) QD=1..16 admission/completion
+    /// and cache-dense conflict scans; `activeIndexBySeq` activates lazily only
+    /// when concurrency exceeds 16.
+    private var activeEntries: ContiguousArray<ActiveEntry> = []
+    private var activeIndexBySeq: [UInt64: Int] = [:]
     private var inFlightRequests: Int = 0
     private var inFlightWriteRequests: Int = 0
     private var inFlightReadRequests: Int = 0
@@ -751,9 +809,9 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
     private var activeBufferedBytesCount: Int = 0
     private var bufferedBytesCount: Int = 0
     private var peakBufferedBytesCount: Int = 0
-    private var waitForAllWritesWaiters: Int = 0
+    private var writeDrainWaiters: [DispatchSemaphore] = []
     private var isShutDown: Bool = false
-    private let shutDownFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let shutDownFlag = Atomic<Bool>(false)
 
     public init(
         maxInFlightRequests: Int = 8,
@@ -779,36 +837,92 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
         }
         self.maxBufferedBytes = max(clampedInFlightBytes, maxBufferedBytes)
         self.telemetry = telemetry
+        self.activeEntries.reserveCapacity(min(64, maxTotalInFlightRequests))
     }
 
     public var currentInFlightRequests: Int {
-        cond.lock(); defer { cond.unlock() }
+        lock.lock(); defer { lock.unlock() }
         return inFlightRequests
     }
 
     public var currentInFlightBytes: Int {
-        cond.lock(); defer { cond.unlock() }
+        lock.lock(); defer { lock.unlock() }
         return inFlightBytesCount
     }
 
     public var currentInFlightWriteBytes: Int {
-        cond.lock(); defer { cond.unlock() }
+        lock.lock(); defer { lock.unlock() }
         return inFlightWriteBytesCount
     }
 
     public var currentBufferedBytes: Int {
-        cond.lock(); defer { cond.unlock() }
+        lock.lock(); defer { lock.unlock() }
         return bufferedBytesCount
     }
 
     public var peakBufferedBytes: Int {
-        cond.lock(); defer { cond.unlock() }
+        lock.lock(); defer { lock.unlock() }
         return peakBufferedBytesCount
     }
 
     public var queuedCount: Int {
-        cond.lock(); defer { cond.unlock() }
+        lock.lock(); defer { lock.unlock() }
         return queue.count - queueHead
+    }
+
+    @inline(__always)
+    private func insertActiveLocked(_ entry: ActiveEntry) {
+        let idx = activeEntries.count
+        activeEntries.append(entry)
+        if !activeIndexBySeq.isEmpty {
+            activeIndexBySeq[entry.entrySequence] = idx
+        } else if activeEntries.count > 16 {
+            activeIndexBySeq.reserveCapacity(activeEntries.count * 2)
+            for i in 0 ..< activeEntries.count {
+                activeIndexBySeq[activeEntries[i].entrySequence] = i
+            }
+        }
+    }
+
+    @inline(__always)
+    private func findActiveIndexLocked(_ seq: UInt64) -> Int? {
+        let n = activeEntries.count
+        guard n > 0 else { return nil }
+        if activeEntries[n - 1].entrySequence == seq { return n - 1 }
+        if activeEntries[0].entrySequence == seq { return 0 }
+        if !activeIndexBySeq.isEmpty {
+            return activeIndexBySeq[seq]
+        }
+        if n > 2 {
+            for i in 1 ..< (n - 1) where activeEntries[i].entrySequence == seq {
+                return i
+            }
+        }
+        return nil
+    }
+
+    @inline(__always)
+    private func removeActiveLocked(_ seq: UInt64) -> ActiveEntry? {
+        guard let idx = findActiveIndexLocked(seq) else { return nil }
+        let lastIdx = activeEntries.count - 1
+        let removed = activeEntries[idx]
+        if idx == lastIdx {
+            activeEntries.removeLast()
+            if !activeIndexBySeq.isEmpty {
+                activeIndexBySeq.removeValue(forKey: seq)
+            }
+        } else {
+            let moved = activeEntries.removeLast()
+            activeEntries[idx] = moved
+            if !activeIndexBySeq.isEmpty {
+                activeIndexBySeq.removeValue(forKey: seq)
+                activeIndexBySeq[moved.entrySequence] = idx
+            }
+        }
+        if activeEntries.isEmpty && !activeIndexBySeq.isEmpty {
+            activeIndexBySeq.removeAll(keepingCapacity: true)
+        }
+        return removed
     }
 
     @inline(__always)
@@ -823,10 +937,21 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
     }
 
     @inline(__always)
-    private func signalWaitersIfNeededLocked() {
-        if waitForAllWritesWaiters > 0 {
-            cond.broadcast()
+    private func hasQueuedWritesLocked() -> Bool {
+        guard queueHead < queue.count else { return false }
+        for i in queueHead ..< queue.count where queue[i].isWriteLike {
+            return true
         }
+        return false
+    }
+
+    @inline(__always)
+    private func takeSignallableWriteWaitersLocked() -> [DispatchSemaphore]? {
+        guard !writeDrainWaiters.isEmpty else { return nil }
+        guard isShutDown || (inFlightWriteRequests == 0 && !hasQueuedWritesLocked()) else { return nil }
+        let waiters = writeDrainWaiters
+        writeDrainWaiters.removeAll(keepingCapacity: true)
+        return waiters
     }
 
     private func conflicts(_ aRange: LBARange?, _ aWrite: Bool, _ aFlush: Bool,
@@ -838,11 +963,11 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
     }
 
     private func conflictsWithActiveLocked(range: LBARange?, isWriteLike: Bool, isFlush: Bool) -> Bool {
-        if active.isEmpty { return false }
+        if activeEntries.isEmpty { return false }
         if !isWriteLike && !isFlush {
             // Reads never conflict with other reads or flushes — O(1) bypass when no writes active.
             guard inFlightWriteRequests > 0, let ra = range else { return false }
-            for act in active.values where act.isWriteLike {
+            for act in activeEntries where act.isWriteLike {
                 if let rb = act.range, ra.overlaps(rb) { return true }
             }
             return false
@@ -852,7 +977,7 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
         }
         if inFlightFlushRequests > 0 { return true }
         guard let ra = range else { return false }
-        for act in active.values {
+        for act in activeEntries {
             if let rb = act.range, ra.overlaps(rb) { return true }
         }
         return false
@@ -913,19 +1038,22 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
         frontendReceivedNanos: UInt64,
         experiencedBackpressure: Bool,
         experiencedRangeConflict: Bool,
-        onCancel: @escaping @Sendable (any Error) -> Void
-    ) -> UInt64 {
+        onCancel: (@Sendable (any Error) -> Void)?,
+        recordWaitInsideLock: Bool = true
+    ) -> (admittedNanos: UInt64, waitedNanos: UInt64) {
         let admittedNanos = DispatchTime.now().uptimeNanoseconds
         let waited = admittedNanos >= frontendReceivedNanos
             ? admittedNanos &- frontendReceivedNanos
             : 0
-        telemetry.recordSchedulerWait(
-            nanoseconds: waited,
-            backpressure: experiencedBackpressure,
-            rangeConflict: experiencedRangeConflict
-        )
+        if recordWaitInsideLock {
+            telemetry.recordSchedulerWait(
+                nanoseconds: waited,
+                backpressure: experiencedBackpressure,
+                rangeConflict: experiencedRangeConflict
+            )
+        }
         telemetry.enterInFlight(commands: 1, bytes: inFlightBytes)
-        active[entrySequence] = ActiveEntry(
+        insertActiveLocked(ActiveEntry(
             requestID: requestID,
             entrySequence: entrySequence,
             range: range,
@@ -934,7 +1062,7 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
             inFlightBytes: inFlightBytes,
             bufferedBytes: bufferedBytes,
             onCancel: onCancel
-        )
+        ))
         inFlightRequests += 1
         if isWriteLike {
             inFlightWriteRequests += 1
@@ -946,7 +1074,7 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
         }
         inFlightBytesCount += inFlightBytes
         activeBufferedBytesCount += bufferedBytes
-        return admittedNanos
+        return (admittedNanos, waited)
     }
 
     @discardableResult
@@ -960,23 +1088,23 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
         onCancel: @escaping @Sendable (any Error) -> Void,
         start: @escaping StartCallback
     ) -> UInt64? {
-        cond.lock()
+        lock.lock()
         if isShutDown {
-            cond.unlock()
+            lock.unlock()
             onCancel(POSIXError(.ECANCELED))
             return nil
         }
         if bufferedBytes > maxBufferedBytes || (bufferedBytes > 0 && (bufferedBytesCount + bufferedBytes) > maxBufferedBytes) {
             let requested = max(bufferedBytes, bufferedBytesCount + bufferedBytes)
             let limit = maxBufferedBytes
-            cond.unlock()
+            lock.unlock()
             telemetry.recordSchedulerWait(nanoseconds: 0, backpressure: true, rangeConflict: false)
             onCancel(IOSchedulerError.bufferBudgetExceeded(requested: requested, limit: limit))
             return nil
         }
         let effectiveInFlightLimit = isWriteLike ? maxInFlightWriteBytes : maxInFlightBytes
         if inFlightBytes > effectiveInFlightLimit {
-            cond.unlock()
+            lock.unlock()
             telemetry.recordSchedulerWait(nanoseconds: 0, backpressure: true, rangeConflict: false)
             onCancel(IOSchedulerError.bufferBudgetExceeded(requested: inFlightBytes, limit: effectiveInFlightLimit))
             return nil
@@ -1001,7 +1129,7 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
                 priorQueueRange: 0..<0
             )
             if check.admit {
-                let admittedNanos = recordAdmittedLocked(
+                let (admittedNanos, waitedNanos) = recordAdmittedLocked(
                     requestID: reqID,
                     entrySequence: entrySeq,
                     range: range,
@@ -1012,20 +1140,20 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
                     frontendReceivedNanos: frontendReceivedNanos,
                     experiencedBackpressure: false,
                     experiencedRangeConflict: false,
-                    onCancel: onCancel
+                    onCancel: onCancel,
+                    recordWaitInsideLock: false
                 )
-                cond.unlock()
-                guard !shutDownFlag.withLock({ $0 }) else { return entrySeq }
-                let completedOnce = OSAllocatedUnfairLock<Bool>(initialState: false)
+                lock.unlock()
+                telemetry.recordSchedulerWait(
+                    nanoseconds: waitedNanos,
+                    backpressure: false,
+                    rangeConflict: false
+                )
+                guard !shutDownFlag.load(ordering: .acquiring) else { return entrySeq }
+                // `completeSlot` removes by unique monotonic `entrySeq` under lock,
+                // guaranteeing exact-once idempotence without allocating a per-op lock box.
                 start(reqID, entrySeq, admittedNanos) { [weak self] in
-                    let first = completedOnce.withLock { done -> Bool in
-                        guard !done else { return false }
-                        done = true
-                        return true
-                    }
-                    if first {
-                        self?.completeSlot(entrySequence: entrySeq)
-                    }
+                    self?.completeSlot(entrySequence: entrySeq)
                 }
                 return entrySeq
             }
@@ -1044,7 +1172,7 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
             queuedEntry.experiencedRangeConflict = check.conflict
             queuedEntry.experiencedBackpressure = check.backpressure
             queue.append(queuedEntry)
-            cond.unlock()
+            lock.unlock()
             return entrySeq
         }
 
@@ -1061,7 +1189,7 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
             start: start
         ))
         let toStart = drainLocked()
-        cond.unlock()
+        lock.unlock()
 
         startAdmittedEntries(toStart)
         return entrySeq
@@ -1069,17 +1197,10 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
 
     private func startAdmittedEntries(_ toStart: [(QueuedEntry, UInt64)]) {
         for (entry, admittedNanos) in toStart {
-            guard !shutDownFlag.withLock({ $0 }) else { return }
-            let completedOnce = OSAllocatedUnfairLock<Bool>(initialState: false)
-            entry.start(entry.requestID, entry.entrySequence, admittedNanos) { [weak self] in
-                let first = completedOnce.withLock { done -> Bool in
-                    guard !done else { return false }
-                    done = true
-                    return true
-                }
-                if first {
-                    self?.completeSlot(entrySequence: entry.entrySequence)
-                }
+            guard !shutDownFlag.load(ordering: .acquiring) else { return }
+            let entrySeq = entry.entrySequence
+            entry.start(entry.requestID, entrySeq, admittedNanos) { [weak self] in
+                self?.completeSlot(entrySequence: entrySeq)
             }
         }
     }
@@ -1090,7 +1211,7 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
     /// removed (never if already admitted or cancelled).
     @discardableResult
     public func cancelQueued(entrySequence: UInt64, makeReason: () -> any Error) -> Bool {
-        cond.lock()
+        lock.lock()
         var foundIdx: Int? = nil
         if queueHead < queue.count {
             for i in queueHead ..< queue.count where queue[i].entrySequence == entrySequence {
@@ -1099,7 +1220,7 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
             }
         }
         guard let idx = foundIdx else {
-            cond.unlock()
+            lock.unlock()
             return false
         }
         let removed: QueuedEntry
@@ -1112,9 +1233,12 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
         }
         bufferedBytesCount = max(0, bufferedBytesCount - removed.bufferedBytes)
         let toStart = drainLocked()
-        signalWaitersIfNeededLocked()
-        cond.unlock()
+        let waiters = takeSignallableWriteWaitersLocked()
+        lock.unlock()
 
+        if let waiters {
+            for sem in waiters { sem.signal() }
+        }
         removed.onCancel(makeReason())
         startAdmittedEntries(toStart)
         return true
@@ -1123,6 +1247,78 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
     @discardableResult
     public func cancelQueued(entrySequence: UInt64, reason: any Error) -> Bool {
         cancelQueued(entrySequence: entrySequence, makeReason: { reason })
+    }
+
+    /// Zero-allocation scoped synchronous admission for `DaemonStore.read`, `write`,
+    /// and `flush`: admits on the uncontended fast path without allocating a
+    /// completion closure, `OSAllocatedUnfairLock<Bool>` box, or `DispatchSemaphore`,
+    /// falling back to `enterSync` only when queued behind conflicting/saturated work.
+    func withSyncSlot<R>(
+        range: LBARange?,
+        isWriteLike: Bool,
+        isFlush: Bool,
+        inFlightBytes: Int,
+        timeout: TimeInterval? = nil,
+        _ body: () throws -> R
+    ) throws -> R {
+        let effectiveLimit = isWriteLike ? maxInFlightWriteBytes : maxInFlightBytes
+        let clampedBytes = min(max(0, inFlightBytes), effectiveLimit)
+        let frontendReceived = DispatchTime.now().uptimeNanoseconds
+
+        lock.lock()
+        if isShutDown {
+            lock.unlock()
+            throw POSIXError(.ECANCELED)
+        }
+        if queueHead >= queue.count {
+            let check = canAdmitCandidateLocked(
+                range: range,
+                isWriteLike: isWriteLike,
+                isFlush: isFlush,
+                inFlightBytes: clampedBytes,
+                bufferedBytes: 0,
+                priorQueueRange: 0..<0
+            )
+            if check.admit {
+                let reqID = nextRequestID
+                nextRequestID &+= 1
+                let entrySeq = nextEntrySequence
+                nextEntrySequence &+= 1
+                let (_, waitedNanos) = recordAdmittedLocked(
+                    requestID: reqID,
+                    entrySequence: entrySeq,
+                    range: range,
+                    isWriteLike: isWriteLike,
+                    isFlush: isFlush,
+                    inFlightBytes: clampedBytes,
+                    bufferedBytes: 0,
+                    frontendReceivedNanos: frontendReceived,
+                    experiencedBackpressure: false,
+                    experiencedRangeConflict: false,
+                    onCancel: nil,
+                    recordWaitInsideLock: false
+                )
+                lock.unlock()
+                telemetry.recordSchedulerWait(
+                    nanoseconds: waitedNanos,
+                    backpressure: false,
+                    rangeConflict: false
+                )
+                defer { completeSlot(entrySequence: entrySeq) }
+                return try body()
+            }
+        }
+        lock.unlock()
+
+        let finishSlot = try enterSync(
+            range: range,
+            isWriteLike: isWriteLike,
+            isFlush: isFlush,
+            inFlightBytes: inFlightBytes,
+            timeout: timeout
+        )
+        defer { finishSlot() }
+        return try body()
     }
 
     /// Blocking admission on this same coordinator so synchronous `read`,
@@ -1141,9 +1337,9 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
 
         // Fast path: uncontended immediate admission without allocating a
         // DispatchSemaphore, SyncAdmitState lock, or QueuedEntry.
-        cond.lock()
+        lock.lock()
         if isShutDown {
-            cond.unlock()
+            lock.unlock()
             throw POSIXError(.ECANCELED)
         }
         if queueHead >= queue.count {
@@ -1160,7 +1356,7 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
                 nextRequestID &+= 1
                 let entrySeq = nextEntrySequence
                 nextEntrySequence &+= 1
-                _ = recordAdmittedLocked(
+                let (_, waitedNanos) = recordAdmittedLocked(
                     requestID: reqID,
                     entrySequence: entrySeq,
                     range: range,
@@ -1171,23 +1367,21 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
                     frontendReceivedNanos: frontendReceived,
                     experiencedBackpressure: false,
                     experiencedRangeConflict: false,
-                    onCancel: { _ in }
+                    onCancel: nil,
+                    recordWaitInsideLock: false
                 )
-                cond.unlock()
-                let completedOnce = OSAllocatedUnfairLock<Bool>(initialState: false)
+                lock.unlock()
+                telemetry.recordSchedulerWait(
+                    nanoseconds: waitedNanos,
+                    backpressure: false,
+                    rangeConflict: false
+                )
                 return { [weak self] in
-                    let first = completedOnce.withLock { done -> Bool in
-                        guard !done else { return false }
-                        done = true
-                        return true
-                    }
-                    if first {
-                        self?.completeSlot(entrySequence: entrySeq)
-                    }
+                    self?.completeSlot(entrySequence: entrySeq)
                 }
             }
         }
-        cond.unlock()
+        lock.unlock()
 
         let sem = DispatchSemaphore(value: 0)
         struct SyncAdmitState {
@@ -1271,7 +1465,7 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
             } else {
                 admitted = queue.remove(at: idx)
             }
-            let admittedNanos = recordAdmittedLocked(
+            let (admittedNanos, _) = recordAdmittedLocked(
                 requestID: admitted.requestID,
                 entrySequence: admitted.entrySequence,
                 range: admitted.range,
@@ -1291,26 +1485,34 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
     }
 
     private func completeSlot(entrySequence: UInt64) {
-        cond.lock()
-        if let removed = active.removeValue(forKey: entrySequence) {
-            inFlightRequests = max(0, inFlightRequests - 1)
-            if removed.isWriteLike {
-                inFlightWriteRequests = max(0, inFlightWriteRequests - 1)
-                inFlightWriteBytesCount = max(0, inFlightWriteBytesCount - removed.inFlightBytes)
-            } else if removed.isFlush {
-                inFlightFlushRequests = max(0, inFlightFlushRequests - 1)
-            } else {
-                inFlightReadRequests = max(0, inFlightReadRequests - 1)
-            }
-            inFlightBytesCount = max(0, inFlightBytesCount - removed.inFlightBytes)
-            activeBufferedBytesCount = max(0, activeBufferedBytesCount - removed.bufferedBytes)
-            bufferedBytesCount = max(0, bufferedBytesCount - removed.bufferedBytes)
-            telemetry.leaveInFlight(commands: 1, bytes: removed.inFlightBytes)
+        lock.lock()
+        guard let removed = removeActiveLocked(entrySequence) else {
+            lock.unlock()
+            return
         }
+        inFlightRequests = max(0, inFlightRequests - 1)
+        if removed.isWriteLike {
+            inFlightWriteRequests = max(0, inFlightWriteRequests - 1)
+            inFlightWriteBytesCount = max(0, inFlightWriteBytesCount - removed.inFlightBytes)
+        } else if removed.isFlush {
+            inFlightFlushRequests = max(0, inFlightFlushRequests - 1)
+        } else {
+            inFlightReadRequests = max(0, inFlightReadRequests - 1)
+        }
+        inFlightBytesCount = max(0, inFlightBytesCount - removed.inFlightBytes)
+        activeBufferedBytesCount = max(0, activeBufferedBytesCount - removed.bufferedBytes)
+        bufferedBytesCount = max(0, bufferedBytesCount - removed.bufferedBytes)
+        // Must leave telemetry in-flight accounting BEFORE admitting the next
+        // queued entry (or releasing `lock` to another submitting thread) so
+        // peak in-flight telemetry never transiently exceeds the configured cap.
+        telemetry.leaveInFlight(commands: 1, bytes: removed.inFlightBytes)
         let toStart = drainLocked()
-        signalWaitersIfNeededLocked()
-        cond.unlock()
+        let waiters = takeSignallableWriteWaitersLocked()
+        lock.unlock()
 
+        if let waiters {
+            for sem in waiters { sem.signal() }
+        }
         if !toStart.isEmpty {
             startAdmittedEntries(toStart)
         }
@@ -1318,18 +1520,20 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
 
     public func releaseActiveBufferedBytes(entrySequence: UInt64, bytes: Int) {
         guard bytes > 0 else { return }
-        cond.lock()
-        if var entry = active[entrySequence] {
-            let reduction = min(bytes, entry.bufferedBytes)
-            entry.bufferedBytes -= reduction
-            active[entrySequence] = entry
+        lock.lock()
+        if let idx = findActiveIndexLocked(entrySequence) {
+            let reduction = min(bytes, activeEntries[idx].bufferedBytes)
+            activeEntries[idx].bufferedBytes -= reduction
             activeBufferedBytesCount = max(0, activeBufferedBytesCount - reduction)
             bufferedBytesCount = max(0, bufferedBytesCount - reduction)
         }
         let toStart = drainLocked()
-        signalWaitersIfNeededLocked()
-        cond.unlock()
+        let waiters = takeSignallableWriteWaitersLocked()
+        lock.unlock()
 
+        if let waiters {
+            for sem in waiters { sem.signal() }
+        }
         if !toStart.isEmpty {
             startAdmittedEntries(toStart)
         }
@@ -1338,16 +1542,23 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
     /// Waits until all currently queued or active write-like operations in this
     /// coordinator have completed (used when a synchronous `flush()` is called).
     public func waitForAllWrites(timeout: TimeInterval) {
-        let deadline = Date(timeIntervalSinceNow: timeout)
-        cond.lock()
-        waitForAllWritesWaiters += 1
-        defer {
-            waitForAllWritesWaiters -= 1
-            cond.unlock()
-        }
-        while inFlightWriteRequests > 0 || (queueHead < queue.count && queue[queueHead...].contains(where: { $0.isWriteLike })) {
-            if !cond.wait(until: deadline) {
-                break
+        let deadline = DispatchTime.now() + timeout
+        while true {
+            lock.lock()
+            if isShutDown || (inFlightWriteRequests == 0 && !hasQueuedWritesLocked()) {
+                lock.unlock()
+                return
+            }
+            let sem = DispatchSemaphore(value: 0)
+            writeDrainWaiters.append(sem)
+            lock.unlock()
+            if sem.wait(timeout: deadline) == .timedOut {
+                lock.lock()
+                if let idx = writeDrainWaiters.firstIndex(where: { $0 === sem }) {
+                    writeDrainWaiters.remove(at: idx)
+                }
+                lock.unlock()
+                return
             }
         }
     }
@@ -1355,17 +1566,15 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
     /// Cancels all queued and active operations with `reason` so every caller
     /// receives its completion callback exactly once on teardown/unmount.
     public func shutdown(reason: any Error) {
-        cond.lock()
+        lock.lock()
         isShutDown = true
-        shutDownFlag.withLock { $0 = true }
+        shutDownFlag.store(true, ordering: .releasing)
         let cancelledQueued: [QueuedEntry] = queueHead < queue.count ? Array(queue[queueHead...]) : []
         queue.removeAll()
         queueHead = 0
-        let cancelledActive = Array(active.values)
-        for act in cancelledActive {
-            telemetry.leaveInFlight(commands: 1, bytes: act.inFlightBytes)
-        }
-        active.removeAll()
+        let cancelledActive = Array(activeEntries)
+        activeEntries.removeAll(keepingCapacity: true)
+        activeIndexBySeq.removeAll(keepingCapacity: true)
         inFlightRequests = 0
         inFlightWriteRequests = 0
         inFlightReadRequests = 0
@@ -1374,14 +1583,21 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
         inFlightWriteBytesCount = 0
         activeBufferedBytesCount = 0
         bufferedBytesCount = 0
-        cond.broadcast()
-        cond.unlock()
+        let waiters = writeDrainWaiters
+        writeDrainWaiters.removeAll(keepingCapacity: true)
+        lock.unlock()
 
+        for act in cancelledActive {
+            telemetry.leaveInFlight(commands: 1, bytes: act.inFlightBytes)
+        }
+        for sem in waiters {
+            sem.signal()
+        }
         for q in cancelledQueued {
             q.onCancel(reason)
         }
         for a in cancelledActive {
-            a.onCancel(reason)
+            a.onCancel?(reason)
         }
     }
 }
@@ -1389,31 +1605,36 @@ public final class AsyncRangeOrderedCoordinator: @unchecked Sendable {
 /// Single GCD-backed deadline watchdog per `DaemonStore`.
 ///
 /// Replaces per-call `DispatchWorkItem` + `DispatchQueue.asyncAfter` timers
-/// with one shared `DispatchSourceTimer` on a dedicated libdispatch queue —
-/// zero per-call timer allocations, 0% idle CPU when empty, and completely
-/// independent of Swift Concurrency's cooperative thread pool (safe under
-/// `LIBDISPATCH_COOPERATIVE_POOL_STRICT=1` even when callers block on
-/// `DispatchSemaphore`).
+/// with one shared `DispatchSourceTimer` on a dedicated libdispatch queue and
+/// an O(1) generation-stamped slot slab (zero Dictionary hashing per call),
+/// 0% idle CPU when empty, and completely independent of Swift Concurrency's
+/// cooperative thread pool (safe under `LIBDISPATCH_COOPERATIVE_POOL_STRICT=1`).
 private final class DispatchDeadlineWatchdog: Sendable {
     private final class Core: @unchecked Sendable {
-        struct Entry {
-            let deadlineNanos: UInt64
-            let onExpire: @Sendable () -> Void
+        struct Slot {
+            var generation: UInt32
+            var deadlineNanos: UInt64
+            var onExpire: (@Sendable () -> Void)?
         }
 
         struct State {
             var closed = false
-            var nextID: UInt64 = 1
-            var entries: [UInt64: Entry] = [:]
+            var nextGeneration: UInt32 = 1
+            var slots: ContiguousArray<Slot> = []
+            var freeIndices: ContiguousArray<Int> = []
             var armedDeadlineNanos: UInt64? = nil
         }
 
-        private let state = OSAllocatedUnfairLock(initialState: State())
+        private let state: OSAllocatedUnfairLock<State>
         private let timerQueue: DispatchQueue
         private let callbackQueue: DispatchQueue
         private let timer: DispatchSourceTimer
 
         init(callbackQueue: DispatchQueue) {
+            var initial = State()
+            initial.slots.reserveCapacity(64)
+            initial.freeIndices.reserveCapacity(64)
+            self.state = OSAllocatedUnfairLock(initialState: initial)
             self.callbackQueue = callbackQueue
             self.timerQueue = DispatchQueue(
                 label: "io.wangan.xvolume.fsext.deadline-watchdog",
@@ -1431,9 +1652,17 @@ private final class DispatchDeadlineWatchdog: Sendable {
             let deadline = DispatchTime.now().uptimeNanoseconds &+ timeoutNanos
             return state.withLock { s in
                 guard !s.closed else { return 0 }
-                let id = s.nextID
-                s.nextID &+= 1
-                s.entries[id] = Entry(deadlineNanos: deadline, onExpire: onExpire)
+                let gen = s.nextGeneration
+                s.nextGeneration &+= 1
+                if s.nextGeneration == 0 { s.nextGeneration = 1 }
+                let idx: Int
+                if let reused = s.freeIndices.popLast() {
+                    idx = reused
+                    s.slots[idx] = Slot(generation: gen, deadlineNanos: deadline, onExpire: onExpire)
+                } else {
+                    idx = s.slots.count
+                    s.slots.append(Slot(generation: gen, deadlineNanos: deadline, onExpire: onExpire))
+                }
                 if s.armedDeadlineNanos == nil || deadline < s.armedDeadlineNanos! {
                     s.armedDeadlineNanos = deadline
                     timer.schedule(
@@ -1442,14 +1671,19 @@ private final class DispatchDeadlineWatchdog: Sendable {
                         leeway: .milliseconds(1)
                     )
                 }
-                return id
+                return (UInt64(gen) << 32) | UInt64(UInt32(idx))
             }
         }
 
         func unregister(_ id: UInt64) {
             guard id != 0 else { return }
-            _ = state.withLock { s in
-                s.entries.removeValue(forKey: id)
+            let gen = UInt32(truncatingIfNeeded: id >> 32)
+            let idx = Int(id & 0xFFFF_FFFF)
+            state.withLock { s in
+                guard idx < s.slots.count, s.slots[idx].generation == gen else { return }
+                s.slots[idx].generation = 0
+                s.slots[idx].onExpire = nil
+                s.freeIndices.append(idx)
             }
         }
 
@@ -1457,7 +1691,8 @@ private final class DispatchDeadlineWatchdog: Sendable {
             state.withLock { s in
                 guard !s.closed else { return }
                 s.closed = true
-                s.entries.removeAll()
+                s.slots.removeAll()
+                s.freeIndices.removeAll()
                 s.armedDeadlineNanos = nil
                 timer.cancel()
             }
@@ -1468,20 +1703,22 @@ private final class DispatchDeadlineWatchdog: Sendable {
             let expired: [@Sendable () -> Void] = state.withLock { s in
                 guard !s.closed else { return [] }
                 var callbacks: [@Sendable () -> Void] = []
-                var expiredKeys: [UInt64] = []
                 var earliest: UInt64? = nil
-                for (id, entry) in s.entries {
-                    if entry.deadlineNanos <= now {
-                        expiredKeys.append(id)
-                        callbacks.append(entry.onExpire)
+                for idx in 0 ..< s.slots.count {
+                    guard s.slots[idx].generation != 0 else { continue }
+                    let dl = s.slots[idx].deadlineNanos
+                    if dl <= now {
+                        if let cb = s.slots[idx].onExpire {
+                            callbacks.append(cb)
+                        }
+                        s.slots[idx].generation = 0
+                        s.slots[idx].onExpire = nil
+                        s.freeIndices.append(idx)
                     } else if let cur = earliest {
-                        if entry.deadlineNanos < cur { earliest = entry.deadlineNanos }
+                        if dl < cur { earliest = dl }
                     } else {
-                        earliest = entry.deadlineNanos
+                        earliest = dl
                     }
-                }
-                for key in expiredKeys {
-                    s.entries.removeValue(forKey: key)
                 }
                 if let next = earliest {
                     s.armedDeadlineNanos = next
@@ -1547,6 +1784,7 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
     /// `BlockAligner` (XVolumeCore) so it is unit-testable without a live target.
     private let aligner: BlockAligner
     public let blockSize: UInt64
+    private let blockShift: Int?
 
     /// Bottleneck telemetry recorder and active scheduler policy.
     public let telemetry: IOTelemetryRecorder
@@ -1565,8 +1803,10 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
     /// `asyncAfter` timers on `rawReadAsync`, `rawWriteAsync`, `rawFlushAsync`,
     /// and `flushAsync` queue waits without touching Swift's cooperative pool.
     private let deadlineWatchdog = DispatchDeadlineWatchdog(callbackQueue: DaemonStore.asyncTimeoutQueue)
-    private let generationLock = OSAllocatedUnfairLock()
-    private var currentConnectionGeneration: UInt64 = 1
+    private let currentConnectionGeneration = Atomic<UInt64>(1)
+    private let injectedSupportsTracedRead: Bool
+    private let injectedSupportsTracedWrite: Bool
+    private let injectedSupportsTracedFlush: Bool
 
     private static let asyncTimeoutQueue = DispatchQueue(
         label: "io.wangan.xvolume.fsext.async-timeout",
@@ -1580,16 +1820,12 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
     )
 
     public var connectionGeneration: UInt64 {
-        generationLock.lock(); defer { generationLock.unlock() }
-        return currentConnectionGeneration
+        currentConnectionGeneration.load(ordering: .acquiring)
     }
 
     @discardableResult
     public func advanceConnectionGeneration() -> UInt64 {
-        generationLock.lock()
-        currentConnectionGeneration &+= 1
-        let gen = currentConnectionGeneration
-        generationLock.unlock()
+        let gen = currentConnectionGeneration.wrappingAdd(1, ordering: .acquiringAndReleasing).newValue
         cache.invalidatePendingForNewGeneration()
         return gen
     }
@@ -1674,9 +1910,14 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
     private static let timeoutsBeforeDead = 3
 
     /// Guards the two fields below across FSKit's arbitrary calling threads.
+    /// Kept as an `NSLock` named `healthLock` for deterministic timeout-claim tests.
     private let healthLock = NSLock()
     private var consecutiveTimeouts = 0
     private var isDead = false
+    /// Lock-free mirrors for zero-NSLock fast checks on `checkAlive()`, `hasFailed`,
+    /// and steady-state `recordSuccess()`.
+    private let isDeadAtomic = Atomic<Bool>(false)
+    private let hasConsecutiveTimeouts = Atomic<Bool>(false)
 
     #if DEBUG
     private let debugTimeoutClaimObserver = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
@@ -1693,8 +1934,7 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
 
     /// Whether this volume has given up. Latched: it never goes back.
     public var hasFailed: Bool {
-        healthLock.lock(); defer { healthLock.unlock() }
-        return isDead
+        isDeadAtomic.load(ordering: .acquiring)
     }
 
     /// Speculative bytes allowed in flight once a stream earns that depth
@@ -1758,8 +1998,10 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
     }
 
     /// A block-aligned read, served from the chunk cache.
-    private func readAligned(offset: UInt64, length: Int) throws -> Data {
-        try checkAlive()
+    private func readAligned(offset: UInt64, length: Int, alreadyCheckedAlive: Bool = false) throws -> Data {
+        if !alreadyCheckedAlive {
+            try checkAlive()
+        }
         do {
             let data = try cache.read(offset: offset, length: length)
             guard data.count == length else { throw POSIXError(.EIO) }
@@ -1785,17 +2027,20 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
     /// what lets DiskImages/APFS reach a conclusion in seconds. Only
     /// unanswered calls count — a SCSI error is an answer, and a bad block
     /// must not condemn a healthy volume.
+    @inline(__always)
     private func checkAlive() throws {
-        healthLock.lock()
-        let dead = isDead
-        healthLock.unlock()
-        if dead { throw POSIXError(.EIO) }
+        if isDeadAtomic.load(ordering: .acquiring) {
+            throw POSIXError(.EIO)
+        }
     }
 
     /// An answer arrived, so whatever came before was not a pattern.
+    @inline(__always)
     private func recordSuccess() {
+        guard hasConsecutiveTimeouts.load(ordering: .acquiring) else { return }
         healthLock.lock()
         consecutiveTimeouts = 0
+        hasConsecutiveTimeouts.store(false, ordering: .releasing)
         healthLock.unlock()
     }
 
@@ -1806,7 +2051,11 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
         healthLock.lock()
         consecutiveTimeouts += 1
         let count = consecutiveTimeouts
-        if count >= Self.timeoutsBeforeDead { isDead = true }
+        hasConsecutiveTimeouts.store(true, ordering: .releasing)
+        if count >= Self.timeoutsBeforeDead {
+            isDead = true
+            isDeadAtomic.store(true, ordering: .releasing)
+        }
         let nowDead = isDead
         healthLock.unlock()
         if nowDead {
@@ -1990,9 +2239,13 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
         self.flushQueueTimeoutNanos = UInt64(resolvedFlushQueueTimeout * 1_000_000_000)
         self.connection = connection
         self.injectedDaemon = injectedDaemon
+        self.injectedSupportsTracedRead = injectedDaemon?.readTraced != nil
+        self.injectedSupportsTracedWrite = injectedDaemon?.writeTraced != nil
+        self.injectedSupportsTracedFlush = injectedDaemon?.flushTraced != nil
         self.session = session
         self.byteCount = byteCount
         self.blockSize = bs
+        self.blockShift = bs.nonzeroBitCount == 1 ? bs.trailingZeroBitCount : nil
         self.aligner = BlockAligner(blockSize: bs, capacity: byteCount)
         let resolvedPolicy = schedulerPolicy ?? IOSchedulerPolicy.resolve()
         self.schedulerPolicy = resolvedPolicy
@@ -2038,6 +2291,7 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
             adaptiveDepth: !pinned,
             sectorBytes: Self.sectorBytes(forBlockSize: Int(bs)),
             fetchSync: { [weak self] offset, length in
+                DaemonTimeOnThisThread.markFetchSync()
                 guard let self else { throw POSIXError(.EIO) }
                 if let data = self.diskTier?.lookup(offset: offset, length: length) { return data }
                 return try self.rawRead(offset: offset, length: length)
@@ -2248,8 +2502,7 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
     /// Reads exactly `[offset, offset+length)` where both are already
     /// block-aligned. Every aligned access funnels through here.
     private func rawRead(offset: UInt64, length: Int) throws -> Data {
-        let ahead = fetchesInFlight.current
-        fetchesInFlight.enter()
+        let ahead = fetchesInFlight.enterReturningPrevious()
         let started = Self.now()
         defer {
             fetchesInFlight.leave()
@@ -2306,6 +2559,26 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
         return p
     }
 
+    @inline(__always)
+    private func lbaRange(alignedOffset: UInt64, alignedLength: Int) -> LBARange {
+        if let shift = blockShift {
+            return LBARange(
+                startLBA: alignedOffset &>> shift,
+                blockCount: UInt32(UInt64(alignedLength) &>> shift)
+            )
+        }
+        return LBARange(
+            startLBA: alignedOffset / blockSize,
+            blockCount: UInt32(UInt64(alignedLength) / blockSize)
+        )
+    }
+
+    private enum RawCallKind: Sendable {
+        case read(offset: UInt64, length: Int, ahead: Int)
+        case write
+        case flush
+    }
+
     private struct RawAsyncCallState<Value: Sendable>: Sendable {
         var settled = false
         var timedOut = false
@@ -2315,34 +2588,89 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
         var watchdogID: UInt64 = 0
     }
 
-    /// Unified non-blocking XPC call runner backed by the store's shared
-    /// `DispatchDeadlineWatchdog`: zero per-call `DispatchWorkItem`, `asyncAfter`,
-    /// or `ReplyOnceGuard` allocations while preserving atomic timeout-claim
-    /// and late-wire-settlement semantics.
-    private func runRawAsyncCall<Value: Sendable>(
-        onEnter: () -> Void,
-        onCallerMetric: @escaping @Sendable (_ tookNanos: UInt64) -> Void,
-        onWireLeave: @escaping @Sendable (_ tookNanos: UInt64, _ didTimeOut: Bool) -> Void,
-        completion: @escaping @Sendable (_ result: Result<Value, any Error>, _ didTimeOut: Bool) -> Void,
-        onWireSettled: (@Sendable (_ wireResult: Result<Value, any Error>, _ didTimeOut: Bool) -> Void)?,
-        dispatch: (_ proxy: XVolumeBackendIOProtocol, _ settleWire: @escaping @Sendable (Result<Value, any Error>) -> Void) -> Void
-    ) {
-        let callState = OSAllocatedUnfairLock(initialState: RawAsyncCallState<Value>())
-        let started = Self.now()
-        let watchdog = self.deadlineWatchdog
+    /// Single-allocation call controller replacing per-call `OSAllocatedUnfairLock`
+    /// + 6 escaping closures (`onCallerMetric`, `onWireLeave`, `finishCaller`,
+    /// `finishWire`, `settleWire`, `onExpire`).
+    private final class RawAsyncCall<Value: Sendable>: @unchecked Sendable {
+        private let callState = OSAllocatedUnfairLock(initialState: RawAsyncCallState<Value>())
+        private let started: UInt64
+        private let kind: RawCallKind
+        private let watchdog: DispatchDeadlineWatchdog
+        private weak var store: DaemonStore?
+        private let completion: @Sendable (_ result: Result<Value, any Error>, _ didTimeOut: Bool) -> Void
+        private let onWireSettled: (@Sendable (_ wireResult: Result<Value, any Error>, _ didTimeOut: Bool) -> Void)?
 
-        let finishCaller: @Sendable (Result<Value, any Error>, Bool) -> Void = { result, didTimeOut in
-            if !didTimeOut {
-                onCallerMetric(Self.now() &- started)
+        init(
+            store: DaemonStore,
+            kind: RawCallKind,
+            watchdog: DispatchDeadlineWatchdog,
+            started: UInt64,
+            completion: @escaping @Sendable (_ result: Result<Value, any Error>, _ didTimeOut: Bool) -> Void,
+            onWireSettled: (@Sendable (_ wireResult: Result<Value, any Error>, _ didTimeOut: Bool) -> Void)?
+        ) {
+            self.store = store
+            self.kind = kind
+            self.watchdog = watchdog
+            self.started = started
+            self.completion = completion
+            self.onWireSettled = onWireSettled
+        }
+
+        @inline(__always)
+        private func recordCallerMetric(store: DaemonStore, took: UInt64) {
+            store.telemetry.recordXPCDuration(nanoseconds: took)
+            switch kind {
+            case .read(let offset, let length, let ahead):
+                store.telemetry.recordSCSICompletion(kind: .read, nanoseconds: took)
+                store.recordFetch(offset: offset, length: length, took: took, ahead: ahead, speculative: false)
+            case .write:
+                store.telemetry.recordSCSICompletion(kind: .write, nanoseconds: took, fua: true)
+            case .flush:
+                store.telemetry.recordSCSICompletion(kind: .flush, nanoseconds: took)
+                if took >= store.slowIONanos {
+                    fsLog.error("slow flush: \(DaemonStore.ms(took), privacy: .public) ms in the daemon")
+                }
             }
-            completion(result, didTimeOut)
-        }
-        let finishWire: @Sendable (Result<Value, any Error>, Bool) -> Void = { result, didTimeOut in
-            onWireLeave(Self.now() &- started, didTimeOut)
-            onWireSettled?(result, didTimeOut)
         }
 
-        let settleWire: @Sendable (Result<Value, any Error>) -> Void = { [weak self] wireResult in
+        @inline(__always)
+        private func recordWireLeave(store: DaemonStore, took: UInt64, didTimeOut: Bool) {
+            switch kind {
+            case .read(let offset, let length, let ahead):
+                store.fetchesInFlight.leave()
+                if didTimeOut {
+                    store.telemetry.recordXPCDuration(nanoseconds: took)
+                    store.telemetry.recordSCSICompletion(kind: .read, nanoseconds: took)
+                    store.recordFetch(offset: offset, length: length, took: took, ahead: ahead, speculative: false)
+                }
+            case .write:
+                store.daemonWritesInFlight.leave()
+                if didTimeOut {
+                    store.telemetry.recordXPCDuration(nanoseconds: took)
+                    store.telemetry.recordSCSICompletion(kind: .write, nanoseconds: took, fua: true)
+                }
+            case .flush:
+                if didTimeOut {
+                    store.telemetry.recordXPCDuration(nanoseconds: took)
+                    store.telemetry.recordSCSICompletion(kind: .flush, nanoseconds: took)
+                }
+            }
+        }
+
+        func installWatchdogID(_ wdID: UInt64) {
+            let unregisterNow = callState.withLock { state -> Bool in
+                if state.settled || state.timedOut {
+                    return true
+                }
+                state.watchdogID = wdID
+                return false
+            }
+            if unregisterNow {
+                watchdog.unregister(wdID)
+            }
+        }
+
+        func settleWire(_ wireResult: Result<Value, any Error>) {
             let decision = callState.withLock { state -> (alreadySettled: Bool, didTimeOut: Bool, completeCallerNow: Bool, completeWireNow: Bool, wdID: UInt64) in
                 if state.settled {
                     return (true, state.timedOut, false, false, 0)
@@ -2373,60 +2701,97 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                 watchdog.unregister(decision.wdID)
             }
             guard !decision.alreadySettled else { return }
+            let took = DaemonStore.now() &- started
+            let storeRef = store
             if decision.completeCallerNow {
-                if case .success = wireResult {
-                    self?.recordSuccess()
+                if let storeRef {
+                    if case .success = wireResult {
+                        storeRef.recordSuccess()
+                    }
+                    recordCallerMetric(store: storeRef, took: took)
                 }
-                finishCaller(wireResult, false)
+                completion(wireResult, false)
             }
             if decision.completeWireNow {
-                finishWire(wireResult, decision.didTimeOut)
+                if let storeRef {
+                    recordWireLeave(store: storeRef, took: took, didTimeOut: decision.didTimeOut)
+                }
+                onWireSettled?(wireResult, decision.didTimeOut)
             }
         }
 
+        func handleTimeout() {
+            let shouldFire = callState.withLock { state -> Bool in
+                state.watchdogID = 0
+                guard !state.settled && !state.timedOut else { return false }
+                state.timedOut = true
+                return true
+            }
+            guard shouldFire else { return }
+            #if DEBUG
+            store?.notifyDebugTimeoutClaimed()
+            #endif
+            let err: any Error = store?.recordTimeout() ?? POSIXError(.ETIMEDOUT)
+            completion(.failure(err), true)
+            let deferredWire = callState.withLock { state -> Result<Value, any Error>? in
+                state.callerCompleted = true
+                guard !state.wireCompleted, let pending = state.pendingLateWireResult else {
+                    return nil
+                }
+                state.pendingLateWireResult = nil
+                state.wireCompleted = true
+                return pending
+            }
+            if let deferredWire {
+                let took = DaemonStore.now() &- started
+                if let storeRef = store {
+                    recordWireLeave(store: storeRef, took: took, didTimeOut: true)
+                }
+                onWireSettled?(deferredWire, true)
+            }
+        }
+    }
+
+    /// Unified non-blocking XPC call runner backed by the store's shared
+    /// `DispatchDeadlineWatchdog` and single-allocation `RawAsyncCall`.
+    private func runRawAsyncCall<Value: Sendable>(
+        kind: RawCallKind,
+        started: UInt64? = nil,
+        completion: @escaping @Sendable (_ result: Result<Value, any Error>, _ didTimeOut: Bool) -> Void,
+        onWireSettled: (@Sendable (_ wireResult: Result<Value, any Error>, _ didTimeOut: Bool) -> Void)?,
+        dispatch: (_ proxy: XVolumeBackendIOProtocol, _ call: RawAsyncCall<Value>) -> Void
+    ) {
         do {
             try checkAlive()
-            let proxy = try daemonForAsyncCall { xpcErr in
-                settleWire(.failure(xpcErr))
-            }
-            onEnter()
-            let wdID = watchdog.register(timeoutNanos: callTimeoutNanos) { [weak self] in
-                let shouldFire = callState.withLock { state -> Bool in
-                    state.watchdogID = 0
-                    guard !state.settled && !state.timedOut else { return false }
-                    state.timedOut = true
-                    return true
-                }
-                guard shouldFire else { return }
-                #if DEBUG
-                self?.notifyDebugTimeoutClaimed()
-                #endif
-                let err: any Error = self?.recordTimeout() ?? POSIXError(.ETIMEDOUT)
-                finishCaller(.failure(err), true)
-                let deferredWire = callState.withLock { state -> Result<Value, any Error>? in
-                    state.callerCompleted = true
-                    guard !state.wireCompleted, let pending = state.pendingLateWireResult else {
-                        return nil
-                    }
-                    state.pendingLateWireResult = nil
-                    state.wireCompleted = true
-                    return pending
-                }
-                if let deferredWire {
-                    finishWire(deferredWire, true)
+            let call = RawAsyncCall<Value>(
+                store: self,
+                kind: kind,
+                watchdog: deadlineWatchdog,
+                started: started ?? Self.now(),
+                completion: completion,
+                onWireSettled: onWireSettled
+            )
+            let proxy: XVolumeBackendIOProtocol
+            if let injectedDaemon {
+                proxy = injectedDaemon
+            } else {
+                proxy = try daemonForAsyncCall { xpcErr in
+                    call.settleWire(.failure(xpcErr))
                 }
             }
-            let unregisterNow = callState.withLock { state -> Bool in
-                if state.settled || state.timedOut {
-                    return true
-                }
-                state.watchdogID = wdID
-                return false
+            switch kind {
+            case .read:
+                fetchesInFlight.enter()
+            case .write:
+                daemonWritesInFlight.enter()
+            case .flush:
+                break
             }
-            if unregisterNow {
-                watchdog.unregister(wdID)
+            let wdID = deadlineWatchdog.register(timeoutNanos: callTimeoutNanos) {
+                call.handleTimeout()
             }
-            dispatch(proxy, settleWire)
+            call.installWatchdogID(wdID)
+            dispatch(proxy, call)
         } catch {
             completion(.failure(error), false)
             onWireSettled?(.failure(error), false)
@@ -2439,58 +2804,51 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
         length: Int,
         requestID: UInt64 = 0,
         frontendReceivedNanos: UInt64 = 0,
+        dispatchedNanos: UInt64? = nil,
         completion: @escaping @Sendable (_ result: Result<(Data, IORequestTrace?), any Error>, _ didTimeOut: Bool) -> Void,
         onWireSettled: (@Sendable (_ wireResult: Result<(Data, IORequestTrace?), any Error>, _ didTimeOut: Bool) -> Void)? = nil
     ) {
         let ahead = fetchesInFlight.current
         runRawAsyncCall(
-            onEnter: { self.fetchesInFlight.enter() },
-            onCallerMetric: { [weak self] took in
-                guard let self else { return }
-                self.telemetry.recordXPCDuration(nanoseconds: took)
-                self.telemetry.recordSCSICompletion(kind: .read, nanoseconds: took)
-                self.recordFetch(offset: offset, length: length, took: took, ahead: ahead, speculative: false)
-            },
-            onWireLeave: { [weak self] took, didTimeOut in
-                guard let self else { return }
-                self.fetchesInFlight.leave()
-                if didTimeOut {
-                    self.telemetry.recordXPCDuration(nanoseconds: took)
-                    self.telemetry.recordSCSICompletion(kind: .read, nanoseconds: took)
-                    self.recordFetch(offset: offset, length: length, took: took, ahead: ahead, speculative: false)
-                }
-            },
+            kind: .read(offset: offset, length: length, ahead: ahead),
+            started: dispatchedNanos,
             completion: completion,
             onWireSettled: onWireSettled
-        ) { proxy, settleWire in
-            let handleReply: @Sendable (Data?, Data?, (any Error)?) -> Void = { data, traceData, err in
-                if let err {
-                    settleWire(.failure(err))
-                    return
-                }
-                guard let data, data.count == length else {
-                    settleWire(.failure(POSIXError(.EIO)))
-                    return
-                }
-                let backendTrace = traceData.flatMap { try? JSONDecoder().decode(IORequestTrace.self, from: $0) }
-                settleWire(.success((data, backendTrace)))
-            }
-            if let tracedRead = proxy.readTraced {
+        ) { proxy, call in
+            if (injectedDaemon == nil || injectedSupportsTracedRead), let tracedRead = proxy.readTraced {
                 tracedRead(
                     session,
                     NSNumber(value: offset),
                     NSNumber(value: length),
                     NSNumber(value: requestID),
-                    NSNumber(value: frontendReceivedNanos),
-                    handleReply
-                )
+                    NSNumber(value: frontendReceivedNanos)
+                ) { data, traceData, err in
+                    if let err {
+                        call.settleWire(.failure(err))
+                        return
+                    }
+                    guard let data, data.count == length else {
+                        call.settleWire(.failure(POSIXError(.EIO)))
+                        return
+                    }
+                    let backendTrace = traceData.flatMap { try? JSONDecoder().decode(IORequestTrace.self, from: $0) }
+                    call.settleWire(.success((data, backendTrace)))
+                }
             } else {
                 proxy.read(
                     session: session,
                     offset: NSNumber(value: offset),
                     length: NSNumber(value: length)
                 ) { data, err in
-                    handleReply(data, nil, err)
+                    if let err {
+                        call.settleWire(.failure(err))
+                        return
+                    }
+                    guard let data, data.count == length else {
+                        call.settleWire(.failure(POSIXError(.EIO)))
+                        return
+                    }
+                    call.settleWire(.success((data, nil)))
                 }
             }
         }
@@ -2502,51 +2860,42 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
         data: Data,
         requestID: UInt64 = 0,
         frontendReceivedNanos: UInt64 = 0,
+        dispatchedNanos: UInt64? = nil,
         completion: @escaping @Sendable (_ result: Result<IORequestTrace?, any Error>, _ didTimeOut: Bool) -> Void,
         onWireSettled: (@Sendable (_ wireResult: Result<IORequestTrace?, any Error>, _ didTimeOut: Bool) -> Void)? = nil
     ) {
         runRawAsyncCall(
-            onEnter: { self.daemonWritesInFlight.enter() },
-            onCallerMetric: { [weak self] took in
-                guard let self else { return }
-                self.telemetry.recordXPCDuration(nanoseconds: took)
-                self.telemetry.recordSCSICompletion(kind: .write, nanoseconds: took, fua: true)
-            },
-            onWireLeave: { [weak self] took, didTimeOut in
-                guard let self else { return }
-                self.daemonWritesInFlight.leave()
-                if didTimeOut {
-                    self.telemetry.recordXPCDuration(nanoseconds: took)
-                    self.telemetry.recordSCSICompletion(kind: .write, nanoseconds: took, fua: true)
-                }
-            },
+            kind: .write,
+            started: dispatchedNanos,
             completion: completion,
             onWireSettled: onWireSettled
-        ) { proxy, settleWire in
-            let handleReply: @Sendable (Data?, (any Error)?) -> Void = { traceData, err in
-                if let err {
-                    settleWire(.failure(err))
-                    return
-                }
-                let backendTrace = traceData.flatMap { try? JSONDecoder().decode(IORequestTrace.self, from: $0) }
-                settleWire(.success(backendTrace))
-            }
-            if let tracedWrite = proxy.writeTraced {
+        ) { proxy, call in
+            if (injectedDaemon == nil || injectedSupportsTracedWrite), let tracedWrite = proxy.writeTraced {
                 tracedWrite(
                     session,
                     NSNumber(value: offset),
                     data,
                     NSNumber(value: requestID),
-                    NSNumber(value: frontendReceivedNanos),
-                    handleReply
-                )
+                    NSNumber(value: frontendReceivedNanos)
+                ) { traceData, err in
+                    if let err {
+                        call.settleWire(.failure(err))
+                        return
+                    }
+                    let backendTrace = traceData.flatMap { try? JSONDecoder().decode(IORequestTrace.self, from: $0) }
+                    call.settleWire(.success(backendTrace))
+                }
             } else {
                 proxy.write(
                     session: session,
                     offset: NSNumber(value: offset),
                     data: data
                 ) { err in
-                    handleReply(nil, err)
+                    if let err {
+                        call.settleWire(.failure(err))
+                    } else {
+                        call.settleWire(.success(nil))
+                    }
                 }
             }
         }
@@ -2556,45 +2905,36 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
     private func rawFlushAsync(
         requestID: UInt64 = 0,
         frontendReceivedNanos: UInt64 = 0,
+        dispatchedNanos: UInt64? = nil,
         completion: @escaping @Sendable (_ result: Result<IORequestTrace?, any Error>, _ didTimeOut: Bool) -> Void,
         onWireSettled: (@Sendable (_ wireResult: Result<IORequestTrace?, any Error>, _ didTimeOut: Bool) -> Void)? = nil
     ) {
         runRawAsyncCall(
-            onEnter: {},
-            onCallerMetric: { [weak self] took in
-                guard let self else { return }
-                self.telemetry.recordXPCDuration(nanoseconds: took)
-                self.telemetry.recordSCSICompletion(kind: .flush, nanoseconds: took)
-                if took >= self.slowIONanos {
-                    fsLog.error("slow flush: \(Self.ms(took), privacy: .public) ms in the daemon")
-                }
-            },
-            onWireLeave: { [weak self] took, didTimeOut in
-                guard let self, didTimeOut else { return }
-                self.telemetry.recordXPCDuration(nanoseconds: took)
-                self.telemetry.recordSCSICompletion(kind: .flush, nanoseconds: took)
-            },
+            kind: .flush,
+            started: dispatchedNanos,
             completion: completion,
             onWireSettled: onWireSettled
-        ) { proxy, settleWire in
-            let handleReply: @Sendable (Data?, (any Error)?) -> Void = { traceData, err in
-                if let err {
-                    settleWire(.failure(err))
-                    return
-                }
-                let backendTrace = traceData.flatMap { try? JSONDecoder().decode(IORequestTrace.self, from: $0) }
-                settleWire(.success(backendTrace))
-            }
-            if let tracedFlush = proxy.flushTraced {
+        ) { proxy, call in
+            if (injectedDaemon == nil || injectedSupportsTracedFlush), let tracedFlush = proxy.flushTraced {
                 tracedFlush(
                     session,
                     NSNumber(value: requestID),
-                    NSNumber(value: frontendReceivedNanos),
-                    handleReply
-                )
+                    NSNumber(value: frontendReceivedNanos)
+                ) { traceData, err in
+                    if let err {
+                        call.settleWire(.failure(err))
+                        return
+                    }
+                    let backendTrace = traceData.flatMap { try? JSONDecoder().decode(IORequestTrace.self, from: $0) }
+                    call.settleWire(.success(backendTrace))
+                }
             } else {
                 proxy.flush(session: session) { err in
-                    handleReply(nil, err)
+                    if let err {
+                        call.settleWire(.failure(err))
+                    } else {
+                        call.settleWire(.success(nil))
+                    }
                 }
             }
         }
@@ -2603,9 +2943,8 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
     /// Core read executed after the caller has already been admitted by `asyncCoordinator`.
     /// Returns an owned `Data` slice so callers never risk writing into a freed buffer.
     private func readCoreData(plan: BlockAligner.Plan, offset: UInt64, length: Int) throws -> Data {
-        let readsAhead = readsInFlight.current
+        let readsAhead = readsInFlight.enterReturningPrevious()
         let fetchesAhead = fetchesInFlight.current
-        readsInFlight.enter()
         DaemonTimeOnThisThread.reset()
         let started = Self.now()
         var succeededBytes: Int? = nil
@@ -2626,14 +2965,8 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
         }
         telemetry.recordReadRequest(bytes: plan.count)
 
-        let beforeStats = cache.stats
         let data = try readAligned(offset: plan.alignedOffset, length: plan.alignedLength)
-        let afterStats = cache.stats
-        if afterStats.hits > beforeStats.hits {
-            telemetry.recordCacheLookup(hit: true)
-        } else if afterStats.misses > beforeStats.misses {
-            telemetry.recordCacheLookup(hit: false)
-        }
+        telemetry.recordCacheLookup(hit: !DaemonTimeOnThisThread.didFetchSync)
         let n = min(plan.count, max(0, data.count - plan.skip))
         let result: Data
         if plan.skip == 0 && n == data.count {
@@ -2654,13 +2987,20 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
         offset: UInt64,
         length: Int
     ) throws -> Int {
-        let readsAhead = readsInFlight.current
+        let readsAhead = readsInFlight.enterReturningPrevious()
         let fetchesAhead = fetchesInFlight.current
-        readsInFlight.enter()
         DaemonTimeOnThisThread.reset()
         let started = Self.now()
-        var succeededBytes: Int? = nil
-        defer {
+        telemetry.recordReadRequest(bytes: plan.count)
+
+        let data: Data
+        do {
+            data = try readAligned(
+                offset: plan.alignedOffset,
+                length: plan.alignedLength,
+                alreadyCheckedAlive: true
+            )
+        } catch {
             readsInFlight.leave()
             let totalReadNanos = Self.now() &- started
             telemetry.recordRequestCompletion(kind: .read, nanoseconds: totalReadNanos)
@@ -2668,23 +3008,16 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                 offset: offset,
                 length: length,
                 alignedLength: plan.alignedLength,
-                servedBytes: succeededBytes,
+                servedBytes: nil,
                 took: totalReadNanos,
                 daemonNanos: DaemonTimeOnThisThread.value,
                 readsAhead: readsAhead,
                 fetchesAhead: fetchesAhead
             )
+            throw error
         }
-        telemetry.recordReadRequest(bytes: plan.count)
-
-        let beforeStats = cache.stats
-        let data = try readAligned(offset: plan.alignedOffset, length: plan.alignedLength)
-        let afterStats = cache.stats
-        if afterStats.hits > beforeStats.hits {
-            telemetry.recordCacheLookup(hit: true)
-        } else if afterStats.misses > beforeStats.misses {
-            telemetry.recordCacheLookup(hit: false)
-        }
+        let tsd = DaemonTimeOnThisThread.snapshot()
+        telemetry.recordCacheLookup(hit: !tsd.didFetchSync)
         let available = min(plan.count, max(0, data.count - plan.skip))
         let n = min(available, buffer.count)
         if n > 0, let dst = buffer.baseAddress {
@@ -2694,31 +3027,39 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                 }
             }
         }
-        succeededBytes = n
+        readsInFlight.leave()
+        let totalReadNanos = Self.now() &- started
+        telemetry.recordRequestCompletion(kind: .read, nanoseconds: totalReadNanos)
+        recordReadCompleted(
+            offset: offset,
+            length: length,
+            alignedLength: plan.alignedLength,
+            servedBytes: n,
+            took: totalReadNanos,
+            daemonNanos: tsd.nanos,
+            readsAhead: readsAhead,
+            fetchesAhead: fetchesAhead
+        )
         return n
     }
 
     public func read(into buffer: UnsafeMutableRawBufferPointer, at offset: UInt64, length: Int) throws -> Int {
         try checkAlive()
         guard let plan = aligner.plan(offset: offset, length: min(length, buffer.count)) else { return 0 }
-        let lbaRange = LBARange(
-            startLBA: plan.alignedOffset / blockSize,
-            blockCount: UInt32(UInt64(plan.alignedLength) / blockSize)
-        )
-        let finishSlot: @Sendable () -> Void
+        let lbaRange = lbaRange(alignedOffset: plan.alignedOffset, alignedLength: plan.alignedLength)
         do {
-            finishSlot = try asyncCoordinator.enterSync(
+            return try asyncCoordinator.withSyncSlot(
                 range: lbaRange,
                 isWriteLike: false,
                 isFlush: false,
                 inFlightBytes: plan.alignedLength,
                 timeout: flushQueueTimeout
-            )
+            ) {
+                try readCoreInto(buffer: buffer, plan: plan, offset: offset, length: length)
+            }
         } catch let error as POSIXError where error.code == .ETIMEDOUT {
             throw recordTimeout()
         }
-        defer { finishSlot() }
-        return try readCoreInto(buffer: buffer, plan: plan, offset: offset, length: length)
     }
 
     public func readAsync(
@@ -2911,6 +3252,61 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
         }
     }
 
+    /// Fused exact-once completion guard + cancellable write payload container
+    /// for `writeAsync`: replaces separate `ReplyOnceGuard<Int>`, wrapper closure,
+    /// and `OSAllocatedUnfairLock<Data?>` allocations with a single heap object.
+    private final class WriteAsyncContext: @unchecked Sendable {
+        private struct State {
+            var payload: Data?
+            var fired = false
+            var completion: (@Sendable (Result<Int, any Error>) -> Void)?
+        }
+        private let state: OSAllocatedUnfairLock<State>
+        private weak var store: DaemonStore?
+
+        init(store: DaemonStore, payload: Data, completion: @escaping @Sendable (Result<Int, any Error>) -> Void) {
+            self.store = store
+            self.state = OSAllocatedUnfairLock(initialState: State(payload: payload, fired: false, completion: completion))
+        }
+
+        /// Atomically claims the payload if not yet cancelled/completed.
+        func takePayloadIfActive() -> Data? {
+            state.withLock { s in
+                guard !s.fired, let p = s.payload else { return nil }
+                s.payload = nil
+                return p
+            }
+        }
+
+        /// Drops any retained payload and fires the caller completion at most once.
+        @discardableResult
+        func complete(_ result: Result<Int, any Error>) -> Bool {
+            let cb = state.withLock { s -> (@Sendable (Result<Int, any Error>) -> Void)? in
+                s.payload = nil
+                guard !s.fired, let handler = s.completion else { return nil }
+                s.fired = true
+                s.completion = nil
+                return handler
+            }
+            guard let cb else { return false }
+            store?.writesInFlight.leave()
+            cb(result)
+            return true
+        }
+    }
+
+    @inline(__always)
+    private static func copySubrangeInPlace(_ payload: Data, into block: inout Data, at skip: Int, count: Int) {
+        guard count > 0 else { return }
+        block.withUnsafeMutableBytes { dst in
+            payload.withUnsafeBytes { src in
+                if let dstBase = dst.baseAddress, let srcBase = src.baseAddress {
+                    dstBase.advanced(by: skip).copyMemory(from: srcBase, byteCount: count)
+                }
+            }
+        }
+    }
+
     public func write(_ data: Data, at offset: UInt64) throws -> Int {
         try checkAlive()
         guard offset < byteCount else { throw POSIXError(.ENOSPC) }
@@ -2929,92 +3325,90 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
             blockCount: UInt32(UInt64(plan.alignedLength) / blockSize)
         )
         let started = Self.now()
-        let finishSlot: @Sendable () -> Void
         do {
-            finishSlot = try asyncCoordinator.enterSync(
+            return try asyncCoordinator.withSyncSlot(
                 range: lbaRange,
                 isWriteLike: true,
                 isFlush: false,
                 inFlightBytes: plan.alignedLength,
                 timeout: flushQueueTimeout
-            )
+            ) {
+                var lockedAt = Self.now()
+                if !isBoundedRangeOrdered {
+                    // In `.standard` mode, keep sync writes serialized under `ioLock`
+                    // after coordinator admission.
+                    ioLock.lock()
+                    lockedAt = Self.now()
+                }
+                defer {
+                    if !isBoundedRangeOrdered { ioLock.unlock() }
+                }
+                telemetry.recordLockWait(nanoseconds: lockedAt &- started)
+
+                // Writes go through the cache in three acts. `willWrite` (before the
+                // device write): arms the write generation against a racing miss
+                // fetch and drops overlapping in-flight speculation. `didWrite`
+                // (after the acknowledgement): patches acknowledged bytes into cached
+                // chunks so write-then-read-back stays a hit. `writeFailed`: what
+                // reached the media is unknowable, so the overlap is dropped. The
+                // range is the RMW-widened one throughout. The RMW branch reads via
+                // `rawRead`, never the cache, so it cannot pick up a stale edge block.
+                cache.willWrite(offset: plan.alignedOffset, length: plan.alignedLength)
+                diskTier?.beginWrite(offset: plan.alignedOffset, length: plan.alignedLength)
+                var daemonNanos: UInt64 = 0
+                do {
+                    guard connectionGeneration == entryGen else {
+                        throw IOSchedulerError.staleConnectionGeneration(
+                            expected: entryGen,
+                            actual: connectionGeneration
+                        )
+                    }
+                    if plan.isExact {
+                        let t = Self.now()
+                        defer { daemonNanos &+= Self.now() &- t }
+                        try rawWrite(offset: plan.alignedOffset, data: payload)
+                        guard connectionGeneration == entryGen else {
+                            throw IOSchedulerError.staleConnectionGeneration(
+                                expected: entryGen,
+                                actual: connectionGeneration
+                            )
+                        }
+                        cache.didWrite(payload, at: plan.alignedOffset)
+                    } else {
+                        // Read-modify-write the partial edge blocks.
+                        let t = Self.now()
+                        defer { daemonNanos &+= Self.now() &- t }
+                        var block = try rawRead(offset: plan.alignedOffset, length: plan.alignedLength)
+                        Self.copySubrangeInPlace(payload, into: &block, at: plan.skip, count: plan.count)
+                        try rawWrite(offset: plan.alignedOffset, data: block)
+                        guard connectionGeneration == entryGen else {
+                            throw IOSchedulerError.staleConnectionGeneration(
+                                expected: entryGen,
+                                actual: connectionGeneration
+                            )
+                        }
+                        cache.didWrite(block, at: plan.alignedOffset)
+                    }
+                    diskTier?.endWrite(offset: plan.alignedOffset, length: plan.alignedLength)
+                } catch {
+                    cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
+                    telemetry.recordCacheInvalidation()
+                    diskTier?.endWrite(offset: plan.alignedOffset, length: plan.alignedLength)
+                    recordWrite(offset: offset, length: plan.count, started: started, lockedAt: lockedAt,
+                                daemonNanos: daemonNanos, rmw: !plan.isExact, failed: true)
+                    throw error
+                }
+                telemetry.recordRequestCompletion(kind: .write, nanoseconds: Self.now() &- started)
+                recordWrite(offset: offset, length: plan.count, started: started, lockedAt: lockedAt,
+                            daemonNanos: daemonNanos, rmw: !plan.isExact, failed: false, countWrite: true)
+
+                // rmw=true: this write cost an extra round trip for the edge blocks.
+                trace("write off=\(offset) len=\(plan.count) rmw=\(!plan.isExact)")
+                return plan.count
+            }
         } catch let error as POSIXError where error.code == .ETIMEDOUT {
             throw recordTimeout()
         }
-        defer { finishSlot() }
-
-        var lockedAt = Self.now()
-        if !isBoundedRangeOrdered {
-            // In `.standard` mode, keep sync writes serialized under `ioLock`
-            // after coordinator admission.
-            ioLock.lock()
-            lockedAt = Self.now()
-        }
-        defer {
-            if !isBoundedRangeOrdered { ioLock.unlock() }
-        }
-        telemetry.recordLockWait(nanoseconds: lockedAt &- started)
-
-        // Writes go through the cache in three acts. `willWrite` (before the
-        // device write): arms the write generation against a racing miss
-        // fetch and drops overlapping in-flight speculation. `didWrite`
-        // (after the acknowledgement): patches acknowledged bytes into cached
-        // chunks so write-then-read-back stays a hit. `writeFailed`: what
-        // reached the media is unknowable, so the overlap is dropped. The
-        // range is the RMW-widened one throughout. The RMW branch reads via
-        // `rawRead`, never the cache, so it cannot pick up a stale edge block.
-        cache.willWrite(offset: plan.alignedOffset, length: plan.alignedLength)
-        diskTier?.beginWrite(offset: plan.alignedOffset, length: plan.alignedLength)
-        var daemonNanos: UInt64 = 0
-        do {
-            guard connectionGeneration == entryGen else {
-                throw IOSchedulerError.staleConnectionGeneration(
-                    expected: entryGen,
-                    actual: connectionGeneration
-                )
-            }
-            if plan.isExact {
-                let t = Self.now()
-                defer { daemonNanos &+= Self.now() &- t }
-                try rawWrite(offset: plan.alignedOffset, data: payload)
-                guard connectionGeneration == entryGen else {
-                    throw IOSchedulerError.staleConnectionGeneration(
-                        expected: entryGen,
-                        actual: connectionGeneration
-                    )
-                }
-                cache.didWrite(payload, at: plan.alignedOffset)
-            } else {
-                // Read-modify-write the partial edge blocks.
-                let t = Self.now()
-                defer { daemonNanos &+= Self.now() &- t }
-                var block = try rawRead(offset: plan.alignedOffset, length: plan.alignedLength)
-                block.replaceSubrange(plan.skip ..< (plan.skip + plan.count), with: payload)
-                try rawWrite(offset: plan.alignedOffset, data: block)
-                guard connectionGeneration == entryGen else {
-                    throw IOSchedulerError.staleConnectionGeneration(
-                        expected: entryGen,
-                        actual: connectionGeneration
-                    )
-                }
-                cache.didWrite(block, at: plan.alignedOffset)
-            }
-            diskTier?.endWrite(offset: plan.alignedOffset, length: plan.alignedLength)
-        } catch {
-            cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
-            telemetry.recordCacheInvalidation()
-            diskTier?.endWrite(offset: plan.alignedOffset, length: plan.alignedLength)
-            recordWrite(offset: offset, length: plan.count, started: started, lockedAt: lockedAt,
-                        daemonNanos: daemonNanos, rmw: !plan.isExact, failed: true)
-            throw error
-        }
-        telemetry.recordRequestCompletion(kind: .write, nanoseconds: Self.now() &- started)
-        recordWrite(offset: offset, length: plan.count, started: started, lockedAt: lockedAt,
-                    daemonNanos: daemonNanos, rmw: !plan.isExact, failed: false, countWrite: true)
-
-        // rmw=true: this write cost an extra round trip for the edge blocks.
-        trace("write off=\(offset) len=\(plan.count) rmw=\(!plan.isExact)")
-        return plan.count
     }
 
     /// True non-blocking write path for FSKit: admits non-overlapping LBA writes
@@ -3026,36 +3420,34 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
         at offset: UInt64,
         completion: @escaping @Sendable (Result<Int, any Error>) -> Void
     ) {
-        writesInFlight.enter()
-        let outerGuard = ReplyOnceGuard<Int> { [weak self] result in
-            self?.writesInFlight.leave()
-            completion(result)
-        }
         let frontendReceived = Self.now()
         guard offset < byteCount else {
-            outerGuard.complete(.failure(POSIXError(.ENOSPC)))
+            completion(.failure(POSIXError(.ENOSPC)))
             return
         }
         guard let plan = aligner.plan(offset: offset, length: data.count) else {
-            outerGuard.complete(.success(0))
+            completion(.success(0))
             return
         }
+        writesInFlight.enter()
         let payload = plan.count == data.count ? data : Data(data.prefix(plan.count))
         let payloadByteCount = payload.count
-        let payloadBox = OSAllocatedUnfairLock<Data?>(initialState: payload)
+        let ctx = WriteAsyncContext(store: self, payload: payload, completion: completion)
         telemetry.recordWriteRequest(bytes: plan.count, isRMW: !plan.isExact)
         let entryGen = connectionGeneration
 
         cache.willWrite(offset: plan.alignedOffset, length: plan.alignedLength)
-        diskTier?.beginWrite(offset: plan.alignedOffset, length: plan.alignedLength)
-        let endDiskWriteOnce = ReplyOnceGuard<Void> { [weak self] _ in
-            self?.diskTier?.endWrite(offset: plan.alignedOffset, length: plan.alignedLength)
+        let endDiskWriteOnce: ReplyOnceGuard<Void>?
+        if let tier = diskTier {
+            tier.beginWrite(offset: plan.alignedOffset, length: plan.alignedLength)
+            endDiskWriteOnce = ReplyOnceGuard<Void> { _ in
+                tier.endWrite(offset: plan.alignedOffset, length: plan.alignedLength)
+            }
+        } else {
+            endDiskWriteOnce = nil
         }
 
-        let lbaRange = LBARange(
-            startLBA: plan.alignedOffset / blockSize,
-            blockCount: UInt32(UInt64(plan.alignedLength) / blockSize)
-        )
+        let lbaRange = lbaRange(alignedOffset: plan.alignedOffset, alignedLength: plan.alignedLength)
 
         asyncCoordinator.submit(
             range: lbaRange,
@@ -3065,47 +3457,26 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
             bufferedBytes: plan.isExact ? payloadByteCount : (payloadByteCount + plan.alignedLength),
             frontendReceivedNanos: frontendReceived,
             onCancel: { [weak self] cancelErr in
-                _ = payloadBox.withLock { storage -> Data? in
-                    defer { storage = nil }
-                    return storage
-                }
                 self?.cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
                 self?.telemetry.recordCacheInvalidation()
-                endDiskWriteOnce.complete(.success(()))
-                outerGuard.complete(.failure(cancelErr))
+                endDiskWriteOnce?.complete(.success(()))
+                ctx.complete(.failure(cancelErr))
             }
         ) { [weak self] opID, seq, admittedNanos, finishSlot in
-            guard !outerGuard.hasFired else {
-                _ = payloadBox.withLock { storage -> Data? in
-                    defer { storage = nil }
-                    return storage
-                }
-                endDiskWriteOnce.complete(.success(()))
-                finishSlot()
-                return
-            }
             guard let self else {
-                _ = payloadBox.withLock { storage -> Data? in
-                    defer { storage = nil }
-                    return storage
-                }
-                endDiskWriteOnce.complete(.success(()))
+                endDiskWriteOnce?.complete(.success(()))
                 finishSlot()
-                outerGuard.complete(.failure(POSIXError(.EIO)))
+                ctx.complete(.failure(POSIXError(.EIO)))
                 return
             }
             guard self.connectionGeneration == entryGen else {
-                _ = payloadBox.withLock { storage -> Data? in
-                    defer { storage = nil }
-                    return storage
-                }
                 let err = IOSchedulerError.staleConnectionGeneration(
                     expected: entryGen,
                     actual: self.connectionGeneration
                 )
                 self.cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
                 self.telemetry.recordCacheInvalidation()
-                endDiskWriteOnce.complete(.success(()))
+                endDiskWriteOnce?.complete(.success(()))
                 self.recordWrite(
                     offset: offset,
                     length: plan.count,
@@ -3116,19 +3487,16 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                     failed: true
                 )
                 finishSlot()
-                outerGuard.complete(.failure(err))
+                ctx.complete(.failure(err))
                 return
             }
 
             let dispatchedNanos = Self.now()
             if plan.isExact {
-                guard let writeData = payloadBox.withLock({ storage -> Data? in
-                    defer { storage = nil }
-                    return storage
-                }) else {
-                    endDiskWriteOnce.complete(.success(()))
+                guard let writeData = ctx.takePayloadIfActive() else {
+                    endDiskWriteOnce?.complete(.success(()))
                     finishSlot()
-                    outerGuard.complete(.failure(POSIXError(.ECANCELED)))
+                    ctx.complete(.failure(POSIXError(.ECANCELED)))
                     return
                 }
                 let cachedCopy: Data? = self.ramCacheBytes > 0 ? writeData : nil
@@ -3137,13 +3505,14 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                     data: writeData,
                     requestID: opID,
                     frontendReceivedNanos: frontendReceived,
+                    dispatchedNanos: dispatchedNanos,
                     completion: { [weak self] writeResult, didTimeOut in
                         guard let self else {
                             if !didTimeOut {
-                                endDiskWriteOnce.complete(.success(()))
+                                endDiskWriteOnce?.complete(.success(()))
                                 finishSlot()
                             }
-                            outerGuard.complete(.failure(POSIXError(.EIO)))
+                            ctx.complete(.failure(POSIXError(.EIO)))
                             return
                         }
                         let completedNanos = Self.now()
@@ -3162,10 +3531,10 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                                 failed: true
                             )
                             if !didTimeOut {
-                                endDiskWriteOnce.complete(.success(()))
+                                endDiskWriteOnce?.complete(.success(()))
                                 finishSlot()
                             }
-                            outerGuard.complete(.failure(err))
+                            ctx.complete(.failure(err))
                         case .success(let backendTrace):
                             guard self.connectionGeneration == entryGen else {
                                 let err = IOSchedulerError.staleConnectionGeneration(
@@ -3174,7 +3543,7 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                                 )
                                 self.cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
                                 self.telemetry.recordCacheInvalidation()
-                                endDiskWriteOnce.complete(.success(()))
+                                endDiskWriteOnce?.complete(.success(()))
                                 self.recordWrite(
                                     offset: offset,
                                     length: plan.count,
@@ -3185,13 +3554,13 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                                     failed: true
                                 )
                                 finishSlot()
-                                outerGuard.complete(.failure(err))
+                                ctx.complete(.failure(err))
                                 return
                             }
                             if let cachedCopy {
                                 self.cache.didWrite(cachedCopy, at: plan.alignedOffset)
                             }
-                            endDiskWriteOnce.complete(.success(()))
+                            endDiskWriteOnce?.complete(.success(()))
                             finishSlot()
                             let repliedNanos = Self.now()
                             let traceTransportDispatched = backendTrace.map {
@@ -3229,23 +3598,23 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                                 daemonNanos: daemonNanos,
                                 rmw: false,
                                 failed: false,
-                                countWrite: true
+                                countWrite: true,
+                                totalNanos: repliedNanos &- frontendReceived
                             )
-                            outerGuard.complete(.success(plan.count))
+                            ctx.complete(.success(plan.count))
                         }
                     },
                     onWireSettled: { [weak self] _, didTimeOut in
-                        if didTimeOut {
-                            self?.cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
-                            self?.diskTier?.invalidate(offset: plan.alignedOffset, length: plan.alignedLength)
-                            self?.telemetry.recordCacheInvalidation()
-                        }
-                        endDiskWriteOnce.complete(.success(()))
+                        guard didTimeOut else { return }
+                        self?.cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
+                        self?.diskTier?.invalidate(offset: plan.alignedOffset, length: plan.alignedLength)
+                        self?.telemetry.recordCacheInvalidation()
+                        endDiskWriteOnce?.complete(.success(()))
                         finishSlot()
                     }
                 )
             } else {
-                let writeDispatched = OSAllocatedUnfairLock(initialState: false)
+                let writeDispatched = Atomic<Bool>(false)
                 self.rawReadAsync(
                     offset: plan.alignedOffset,
                     length: plan.alignedLength,
@@ -3253,23 +3622,15 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                     frontendReceivedNanos: frontendReceived,
                     completion: { [weak self] readResult, readDidTimeOut in
                         guard let self else {
-                            _ = payloadBox.withLock { storage -> Data? in
-                                defer { storage = nil }
-                                return storage
-                            }
                             if !readDidTimeOut {
-                                endDiskWriteOnce.complete(.success(()))
+                                endDiskWriteOnce?.complete(.success(()))
                                 finishSlot()
                             }
-                            outerGuard.complete(.failure(POSIXError(.EIO)))
+                            ctx.complete(.failure(POSIXError(.EIO)))
                             return
                         }
                         switch readResult {
                         case .failure(let err):
-                            _ = payloadBox.withLock { storage -> Data? in
-                                defer { storage = nil }
-                                return storage
-                            }
                             let completedNanos = Self.now()
                             self.cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
                             self.telemetry.recordCacheInvalidation()
@@ -3283,49 +3644,36 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                                 failed: true
                             )
                             if !readDidTimeOut {
-                                endDiskWriteOnce.complete(.success(()))
+                                endDiskWriteOnce?.complete(.success(()))
                                 finishSlot()
                             }
-                            outerGuard.complete(.failure(err))
+                            ctx.complete(.failure(err))
                         case .success(let (readBlock, readBackendTrace)):
                             var block = readBlock
                             guard self.connectionGeneration == entryGen else {
-                                _ = payloadBox.withLock { storage -> Data? in
-                                    defer { storage = nil }
-                                    return storage
-                                }
                                 let err = IOSchedulerError.staleConnectionGeneration(
                                     expected: entryGen,
                                     actual: self.connectionGeneration
                                 )
                                 self.cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
                                 self.telemetry.recordCacheInvalidation()
-                                endDiskWriteOnce.complete(.success(()))
+                                endDiskWriteOnce?.complete(.success(()))
                                 finishSlot()
-                                outerGuard.complete(.failure(err))
+                                ctx.complete(.failure(err))
                                 return
                             }
-                            var mergedOk = false
-                            do {
-                                if let inputData = payloadBox.withLock({ storage -> Data? in
-                                    defer { storage = nil }
-                                    return storage
-                                }) {
-                                    block.replaceSubrange(plan.skip ..< (plan.skip + plan.count), with: inputData)
-                                    mergedOk = true
-                                }
-                            }
-                            guard mergedOk else {
+                            guard let inputData = ctx.takePayloadIfActive() else {
                                 self.cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
                                 self.telemetry.recordCacheInvalidation()
-                                endDiskWriteOnce.complete(.success(()))
+                                endDiskWriteOnce?.complete(.success(()))
                                 finishSlot()
-                                outerGuard.complete(.failure(POSIXError(.ECANCELED)))
+                                ctx.complete(.failure(POSIXError(.ECANCELED)))
                                 return
                             }
+                            Self.copySubrangeInPlace(inputData, into: &block, at: plan.skip, count: plan.count)
                             let immutableBlock = block
                             let cachedBlock: Data? = self.ramCacheBytes > 0 ? immutableBlock : nil
-                            writeDispatched.withLock { $0 = true }
+                            writeDispatched.store(true, ordering: .releasing)
                             self.rawWriteAsync(
                                 offset: plan.alignedOffset,
                                 data: immutableBlock,
@@ -3334,10 +3682,10 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                                 completion: { [weak self] writeResult, writeDidTimeOut in
                                     guard let self else {
                                         if !writeDidTimeOut {
-                                            endDiskWriteOnce.complete(.success(()))
+                                            endDiskWriteOnce?.complete(.success(()))
                                             finishSlot()
                                         }
-                                        outerGuard.complete(.failure(POSIXError(.EIO)))
+                                        ctx.complete(.failure(POSIXError(.EIO)))
                                         return
                                     }
                                     let completedNanos = Self.now()
@@ -3356,10 +3704,10 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                                             failed: true
                                         )
                                         if !writeDidTimeOut {
-                                            endDiskWriteOnce.complete(.success(()))
+                                            endDiskWriteOnce?.complete(.success(()))
                                             finishSlot()
                                         }
-                                        outerGuard.complete(.failure(err))
+                                        ctx.complete(.failure(err))
                                     case .success(let writeBackendTrace):
                                         guard self.connectionGeneration == entryGen else {
                                             let err = IOSchedulerError.staleConnectionGeneration(
@@ -3368,15 +3716,15 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                                             )
                                             self.cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
                                             self.telemetry.recordCacheInvalidation()
-                                            endDiskWriteOnce.complete(.success(()))
+                                            endDiskWriteOnce?.complete(.success(()))
                                             finishSlot()
-                                            outerGuard.complete(.failure(err))
+                                            ctx.complete(.failure(err))
                                             return
                                         }
                                         if let cachedBlock {
                                             self.cache.didWrite(cachedBlock, at: plan.alignedOffset)
                                         }
-                                        endDiskWriteOnce.complete(.success(()))
+                                        endDiskWriteOnce?.complete(.success(()))
                                         finishSlot()
                                         let repliedNanos = Self.now()
                                         let traceTransportDispatched = (readBackendTrace ?? writeBackendTrace).map {
@@ -3416,28 +3764,25 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
                                             failed: false,
                                             countWrite: true
                                         )
-                                        outerGuard.complete(.success(plan.count))
+                                        ctx.complete(.success(plan.count))
                                     }
                                 },
                                 onWireSettled: { [weak self] _, writeDidTimeOut in
-                                    if writeDidTimeOut {
-                                        self?.cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
-                                        self?.diskTier?.invalidate(offset: plan.alignedOffset, length: plan.alignedLength)
-                                        self?.telemetry.recordCacheInvalidation()
-                                    }
-                                    endDiskWriteOnce.complete(.success(()))
+                                    guard writeDidTimeOut else { return }
+                                    self?.cache.writeFailed(offset: plan.alignedOffset, length: plan.alignedLength)
+                                    self?.diskTier?.invalidate(offset: plan.alignedOffset, length: plan.alignedLength)
+                                    self?.telemetry.recordCacheInvalidation()
+                                    endDiskWriteOnce?.complete(.success(()))
                                     finishSlot()
                                 }
                             )
                         }
                     },
                     onWireSettled: { [weak self] _, readDidTimeOut in
-                        let startedWrite = writeDispatched.withLock { $0 }
-                        if !startedWrite && readDidTimeOut {
-                            self?.diskTier?.invalidate(offset: plan.alignedOffset, length: plan.alignedLength)
-                            endDiskWriteOnce.complete(.success(()))
-                            finishSlot()
-                        }
+                        guard readDidTimeOut, !writeDispatched.load(ordering: .acquiring) else { return }
+                        self?.diskTier?.invalidate(offset: plan.alignedOffset, length: plan.alignedLength)
+                        endDiskWriteOnce?.complete(.success(()))
+                        finishSlot()
                     }
                 )
             }
@@ -3451,44 +3796,43 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
     /// is why the target should also be configured write-through.
     public func flush() throws {
         try checkAlive()
-        let finishSlot: @Sendable () -> Void
         do {
-            finishSlot = try asyncCoordinator.enterSync(
+            try asyncCoordinator.withSyncSlot(
                 range: nil,
                 isWriteLike: false,
                 isFlush: true,
                 inFlightBytes: 0,
                 timeout: flushQueueTimeout
-            )
+            ) {
+                if !isBoundedRangeOrdered {
+                    ioLock.lock()
+                }
+                defer {
+                    if !isBoundedRangeOrdered { ioLock.unlock() }
+                }
+                let started = Self.now()
+                defer {
+                    let took = Self.now() &- started
+                    telemetry.recordXPCDuration(nanoseconds: took)
+                    telemetry.recordSCSICompletion(kind: .flush, nanoseconds: took)
+                    if took >= slowIONanos {
+                        fsLog.error("slow flush: \(Self.ms(took), privacy: .public) ms in the daemon")
+                    }
+                }
+                let _: Void = try daemonCallValue { proxy, done in
+                    proxy.flush(session: self.session) { e in
+                        if let e {
+                            done(.failure(e))
+                        } else {
+                            done(.success(()))
+                        }
+                    }
+                }
+                lock.lock(); flushCount += 1; lock.unlock()
+            }
         } catch let error as POSIXError where error.code == .ETIMEDOUT {
             throw recordTimeout()
         }
-        defer { finishSlot() }
-        if !isBoundedRangeOrdered {
-            ioLock.lock()
-        }
-        defer {
-            if !isBoundedRangeOrdered { ioLock.unlock() }
-        }
-        let started = Self.now()
-        defer {
-            let took = Self.now() &- started
-            telemetry.recordXPCDuration(nanoseconds: took)
-            telemetry.recordSCSICompletion(kind: .flush, nanoseconds: took)
-            if took >= slowIONanos {
-                fsLog.error("slow flush: \(Self.ms(took), privacy: .public) ms in the daemon")
-            }
-        }
-        let _: Void = try daemonCallValue { proxy, done in
-            proxy.flush(session: self.session) { e in
-                if let e {
-                    done(.failure(e))
-                } else {
-                    done(.success(()))
-                }
-            }
-        }
-        lock.lock(); flushCount += 1; lock.unlock()
     }
 
     public func flushAsync(completion: @escaping @Sendable (Result<Void, any Error>) -> Void) {
@@ -3742,8 +4086,9 @@ public final class DaemonStore: LUNStore, @unchecked Sendable {
     /// Count the write, keep the longest, and log it with its breakdown when it
     /// took at least `slowIONanos`.
     private func recordWrite(offset: UInt64, length: Int, started: UInt64, lockedAt: UInt64,
-                             daemonNanos: UInt64, rmw: Bool, failed: Bool, countWrite: Bool = false) {
-        let total = Self.now() &- started
+                             daemonNanos: UInt64, rmw: Bool, failed: Bool, countWrite: Bool = false,
+                             totalNanos: UInt64? = nil) {
+        let total = totalNanos ?? (Self.now() &- started)
         lock.lock()
         if countWrite {
             writeCount += 1

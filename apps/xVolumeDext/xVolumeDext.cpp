@@ -413,11 +413,21 @@ struct xVolumeDext_IVars
     uint64_t cZombieExpired;  // zombie slots freed by quarantine expiry
     uint8_t _padColdCounters[128];
 
-    // --- Group G: FIFO parked ring ---
-    uint32_t parkedLock;
-    uint64_t parkedHead;
+    // --- Group G1: producer-hot ring tail (Default queue) ---
     uint64_t parkedTail;
-    uint8_t _padRingCtrl[128];
+    uint64_t cachedParkedHead; // producer-private shadow of parkedHead
+    uint32_t producerInRing;   // Dekker active flag vs ringMaintenance
+    uint8_t _padRingProd[128];
+
+    // --- Group G2: consumer-hot ring head (externalMethodQueue) ---
+    uint64_t parkedHead;
+    uint32_t consumerInRing;   // Dekker active flag vs ringMaintenance
+    uint8_t _padRingCons[128];
+
+    // --- Group G3: cold ring maintenance (compaction & disconnect reset only) ---
+    uint32_t parkedLock;
+    uint32_t ringMaintenance;
+    uint8_t _padRingMaint[128];
     ParkedRingEntry parkedRing[kParkedRingCapacity];
     uint8_t _padRingData[128];
 
@@ -450,18 +460,25 @@ static inline void EndGeometryWrite(xVolumeDext_IVars * ivars)
 {
     uint64_t seq = __atomic_load_n(&ivars->geometrySeq, __ATOMIC_RELAXED);
     __atomic_store_n(&ivars->geometrySeq, seq + 1ull, __ATOMIC_RELEASE);
+    // Dekker SEQ_CST fence paired with ParkTaskForDaemonImpl's kSlotParked ->
+    // SEQ_CST -> geometrySeq check so no park can race past Unpublish/Stop.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
-static inline void ReadGeometrySnapshot(xVolumeDext_IVars * ivars,
-                                        uint32_t * outBlockSize,
-                                        uint64_t * outBlockCount,
-                                        bool * outPresent)
+static inline void ReadGeometrySnapshotEx(xVolumeDext_IVars * ivars,
+                                          uint32_t * outBlockSize,
+                                          uint64_t * outBlockCount,
+                                          bool * outPresent,
+                                          uint64_t * outTargetGen,
+                                          uint64_t * outSeq)
 {
 #if XVOLUME_DEXT_RAM_DISK
     (void)ivars;
     *outBlockSize  = kLUNBlockSize;
     *outBlockCount = kLUNBlockCount;
     *outPresent    = true;
+    *outTargetGen  = 0ull;
+    *outSeq        = 0ull;
 #else
     for (;;) {
         uint64_t s1 = __atomic_load_n(&ivars->geometrySeq, __ATOMIC_ACQUIRE);
@@ -471,11 +488,12 @@ static inline void ReadGeometrySnapshot(xVolumeDext_IVars * ivars,
 #endif
             continue;
         }
-        const bool pub    = __atomic_load_n(&ivars->lunPublished, __ATOMIC_RELAXED);
-        const uint32_t bs = __atomic_load_n(&ivars->lunBlockSize, __ATOMIC_RELAXED);
-        const uint64_t bc = __atomic_load_n(&ivars->lunBlockCount, __ATOMIC_RELAXED);
+        const bool pub       = __atomic_load_n(&ivars->lunPublished, __ATOMIC_RELAXED);
+        const uint32_t bs    = __atomic_load_n(&ivars->lunBlockSize, __ATOMIC_RELAXED);
+        const uint64_t bc    = __atomic_load_n(&ivars->lunBlockCount, __ATOMIC_RELAXED);
+        const uint64_t gen   = __atomic_load_n(&ivars->desiredGeneration, __ATOMIC_RELAXED);
 #if XVOLUME_DEXT_PREPUBLISH_MEDIA
-        const bool ever   = __atomic_load_n(&ivars->everPublished, __ATOMIC_RELAXED);
+        const bool ever      = __atomic_load_n(&ivars->everPublished, __ATOMIC_RELAXED);
 #endif
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         uint64_t s2 = __atomic_load_n(&ivars->geometrySeq, __ATOMIC_RELAXED);
@@ -491,10 +509,44 @@ static inline void ReadGeometrySnapshot(xVolumeDext_IVars * ivars,
             *outBlockCount = bc;
             *outPresent    = pub && (bs != 0) && (bc != 0);
 #endif
+            *outTargetGen  = gen;
+            *outSeq        = s1;
             return;
         }
     }
 #endif
+}
+
+static inline void ReadGeometrySnapshot(xVolumeDext_IVars * ivars,
+                                        uint32_t * outBlockSize,
+                                        uint64_t * outBlockCount,
+                                        bool * outPresent)
+{
+    uint64_t targetGen = 0;
+    uint64_t seq = 0;
+    ReadGeometrySnapshotEx(ivars, outBlockSize, outBlockCount, outPresent, &targetGen, &seq);
+}
+
+// Cold maintenance barrier for parkedRing compaction (tail - head >= 512) and
+// AbortAllParkedTasks reset. Serializes maintenance under parkedLock and waits
+// for any active lock-free SPSC producer/consumer to exit the ring.
+static inline void EnterRingMaintenance(xVolumeDext_IVars * ivars)
+{
+    AcquireGeometryLock(&ivars->parkedLock);
+    __atomic_fetch_add(&ivars->ringMaintenance, 1u, __ATOMIC_ACQ_REL);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&ivars->producerInRing, __ATOMIC_ACQUIRE) != 0u ||
+           __atomic_load_n(&ivars->consumerInRing, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+}
+
+static inline void LeaveRingMaintenance(xVolumeDext_IVars * ivars)
+{
+    __atomic_fetch_sub(&ivars->ringMaintenance, 1u, __ATOMIC_RELEASE);
+    ReleaseGeometryLock(&ivars->parkedLock);
 }
 
 // 256-bit occupancy mask helpers. Bit `index` is set (0 -> 1, ACQ_REL) by
@@ -549,25 +601,28 @@ static inline bool TryClaimFreeSlot(xVolumeDext_IVars * ivars,
             if (freeBits == 0ull) break;
             const uint32_t bit = (uint32_t)__builtin_ctzll(freeBits);
             const uint64_t bitMask = 1ull << bit;
-            if (!__atomic_compare_exchange_n(&ivars->busySlotMask[w], &busy,
-                                             busy | bitMask, true,
-                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            // Atomic fetch_or (ARM64 LSE ldsetal) never fails due to concurrent
+            // bit clears in the same 64-bit word from CompleteTaskBatchFromDaemon.
+            const uint64_t prev = __atomic_fetch_or(&ivars->busySlotMask[w], bitMask, __ATOMIC_ACQ_REL);
+            if (__builtin_expect((prev & bitMask) != 0ull, 0)) {
+                busy = prev;
                 continue;
             }
             const uint32_t idx = (w << 6u) | bit;
             ParkedTask * t = &ivars->tasks[idx];
-            uint64_t gen = 0;
-            if (__builtin_expect(SlotClaimFreeForParking(t, &gen), 1)) {
+            // Exclusive owner of bit `idx` (0 -> 1 ACQ_REL synchronizes with prior
+            // ReleaseSlotToFree RELEASE). If the slot is cleanly kSlotFree, no
+            // concurrent writer exists for stateWord, avoiding a second atomic CAS.
+            const uint64_t word = SlotLoad(t);
+            if (__builtin_expect(SlotWordState(word) == kSlotFree, 1)) {
+                uint64_t nextGen = SlotWordGen(word) + 1ull;
+                if (nextGen == 0ull) nextGen = 1ull;
+                SlotStoreGen(t, nextGen, kSlotParking);
                 *outIndex = idx;
-                *outGen = gen;
+                *outGen = nextGen;
                 return true;
             }
-            if (SlotState(t) == kSlotFree) {
-                ClearBusySlotBit(ivars, idx);
-                busy = __atomic_load_n(&ivars->busySlotMask[w], __ATOMIC_ACQUIRE);
-            } else {
-                busy |= bitMask;
-            }
+            busy = prev | bitMask;
         }
     }
     return false;
@@ -1823,15 +1878,62 @@ xVolumeDext::FetchPendingTaskBatch(void * outItems, uint32_t maxItems)
     XVolumeFetchBatchItem * out = static_cast<XVolumeFetchBatchItem *>(outItems);
     uint32_t fetchedCount = 0;
 
-    // Pop in strict FIFO submission order from parkedRing. Hold parkedLock ONLY
-    // while copying contiguous 16-byte ring entries and advancing parkedHead so
-    // ParkTaskForDaemon on Default queue is never stalled behind slot CASes or
-    // scattered ParkedTask copies.
+    // Pop in strict FIFO submission order from parkedRing. Fast path uses the
+    // lock-free SPSC consumer protocol (zero parkedLock spinlock RMWs and zero
+    // intermediate 512-byte stack copy), falling back to parkedLock only during
+    // rare compaction or disconnect reset (ringMaintenance != 0).
     while (fetchedCount < maxItems) {
-        ParkedRingEntry popped[kXVolumeBatchMaxItems];
         const uint32_t want = maxItems - fetchedCount;
-        uint32_t poppedCount = 0;
 
+        __atomic_store_n(&ivars->consumerInRing, 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(__atomic_load_n(&ivars->ringMaintenance, __ATOMIC_ACQUIRE) == 0u, 1)) {
+            const uint64_t head = __atomic_load_n(&ivars->parkedHead, __ATOMIC_RELAXED);
+            const uint64_t tail = __atomic_load_n(&ivars->parkedTail, __ATOMIC_ACQUIRE);
+            uint64_t avail64 = (head < tail) ? (tail - head) : 0ull;
+            if (avail64 > want) avail64 = want;
+            const uint32_t poppedCount = (uint32_t)avail64;
+            if (poppedCount > 0u) {
+                for (uint32_t k = 0; k < poppedCount; k++) {
+                    const ParkedRingEntry e = ivars->parkedRing[(head + k) & (kParkedRingCapacity - 1)];
+                    if (k + 1u < poppedCount) {
+                        const uint32_t nextSlot =
+                            ivars->parkedRing[(head + k + 1u) & (kParkedRingCapacity - 1)].slotIndex;
+                        if (nextSlot < kXVolumeRequestSlotCount) {
+                            __builtin_prefetch(&ivars->tasks[nextSlot], 1, 1);
+                        }
+                    }
+                    if (e.slotIndex >= kXVolumeRequestSlotCount) continue;
+                    ParkedTask * t = &ivars->tasks[e.slotIndex];
+                    const uint64_t w = SlotLoad(t);
+                    // SlotLoad already performed __ATOMIC_ACQUIRE, synchronizing with
+                    // ParkTaskForDaemon's __ATOMIC_RELEASE store of kSlotParked.
+                    if (SlotWordState(w) != kSlotParked ||
+                        __atomic_load_n(&t->taskTag, __ATOMIC_RELAXED) != e.taskTag) continue;
+                    if (!SlotCASGen(t, SlotWordGen(w), kSlotParked, kSlotFetched)) continue;
+
+                    XVolumeFetchBatchItem & item = out[fetchedCount];
+                    item.taskTag        = e.taskTag;
+                    item.slotIndex      = e.slotIndex;
+                    item.targetID       = (uint32_t)t->targetID;
+                    item.lun            = 0;
+                    item.direction      = t->direction;
+                    item.transferLength = t->transferLength;
+                    item.cdbLength      = t->cdbLength;
+                    memcpy(item.cdb, t->cdb, 16);
+                    fetchedCount++;
+                }
+                __atomic_store_n(&ivars->parkedHead, head + poppedCount, __ATOMIC_RELEASE);
+            }
+            __atomic_store_n(&ivars->consumerInRing, 0u, __ATOMIC_RELEASE);
+            if (poppedCount < want) break;
+            continue;
+        }
+        __atomic_store_n(&ivars->consumerInRing, 0u, __ATOMIC_RELEASE);
+
+        // Cold fallback while ringMaintenance != 0: serialize under parkedLock.
+        ParkedRingEntry popped[kXVolumeBatchMaxItems];
+        uint32_t poppedCount = 0;
         AcquireGeometryLock(&ivars->parkedLock);
         const uint64_t head = __atomic_load_n(&ivars->parkedHead, __ATOMIC_RELAXED);
         const uint64_t tail = __atomic_load_n(&ivars->parkedTail, __ATOMIC_RELAXED);
@@ -1861,8 +1963,6 @@ xVolumeDext::FetchPendingTaskBatch(void * outItems, uint32_t maxItems)
             if (e.slotIndex >= kXVolumeRequestSlotCount) continue;
             ParkedTask * t = &ivars->tasks[e.slotIndex];
             const uint64_t w = SlotLoad(t);
-            // SlotLoad already performed __ATOMIC_ACQUIRE, synchronizing with
-            // ParkTaskForDaemon's __ATOMIC_RELEASE store of kSlotParked.
             if (SlotWordState(w) != kSlotParked ||
                 __atomic_load_n(&t->taskTag, __ATOMIC_RELAXED) != e.taskTag) continue;
             if (!SlotCASGen(t, SlotWordGen(w), kSlotParked, kSlotFetched)) continue;
@@ -1879,13 +1979,13 @@ xVolumeDext::FetchPendingTaskBatch(void * outItems, uint32_t maxItems)
             fetchedCount++;
         }
 
-        // If we drained fewer entries than requested, the ring was empty on
-        // unlock; exit without a redundant second parkedLock acquisition.
         if (poppedCount < want) break;
     }
 
     if (fetchedCount > 0) {
-        __atomic_fetch_add(&ivars->cFetched, fetchedCount, __ATOMIC_RELAXED);
+        // Single-writer relaxed update on externalMethodQueue (zero atomic RMW).
+        const uint64_t prev = __atomic_load_n(&ivars->cFetched, __ATOMIC_RELAXED);
+        __atomic_store_n(&ivars->cFetched, prev + fetchedCount, __ATOMIC_RELAXED);
     }
     return fetchedCount;
 }
@@ -2287,10 +2387,13 @@ xVolumeDext::AbortParkedTasksUpToGeneration(uint64_t maxTargetGen,
 
     sweepAllSlots();
     if (maxTargetGen == ~0ull) {
-        AcquireGeometryLock(&ivars->parkedLock);
-        __atomic_store_n(&ivars->parkedHead, 0ull, __ATOMIC_RELEASE);
+        EnterRingMaintenance(ivars);
+        // Zero tail before head so concurrent HasPendingTasks() never observes
+        // head == 0 < oldTail (spurious true).
         __atomic_store_n(&ivars->parkedTail, 0ull, __ATOMIC_RELEASE);
-        ReleaseGeometryLock(&ivars->parkedLock);
+        __atomic_store_n(&ivars->parkedHead, 0ull, __ATOMIC_RELEASE);
+        ivars->cachedParkedHead = 0ull;
+        LeaveRingMaintenance(ivars);
     }
     // Second sweep catches any slot that raced from kSlotParking -> kSlotParked
     // (or was popped into kSlotFetched) during the first pass.
@@ -2436,7 +2539,8 @@ CompleteTaskInternal(xVolumeDext * ctrl,
                      uint32_t dataLength,
                      uint32_t senseLength,
                      uint32_t * outFreedSlot,
-                     bool * outDidComplete)
+                     bool * outDidComplete,
+                     uint64_t * deferredClearMask = nullptr)
 {
     auto reclaimAbortedSlot = [&](ParkedTask * t, uint32_t idx, uint64_t g) {
         for (;;) {
@@ -2550,7 +2654,12 @@ CompleteTaskInternal(xVolumeDext * ctrl,
                     completion->release();
                 }
             });
-            ReleaseSlotToFree(ivars, i, g);
+            if (deferredClearMask != nullptr) {
+                SlotStoreGen(&ivars->tasks[i], g, kSlotFree);
+                deferredClearMask[i >> 6u] |= (1ull << (i & 63u));
+            } else {
+                ReleaseSlotToFree(ivars, i, g);
+            }
             *outFreedSlot = i;
             return true;
         }
@@ -2598,7 +2707,8 @@ xVolumeDext::CompleteTaskWithSlotHint(uint64_t taskTag, uint32_t slotHint,
                          scsiStatus, dataLength, senseLength,
                          &freedSlot, &didComplete);
     if (didComplete) {
-        CountUp(&ivars->cCompleted);
+        const uint64_t prev = __atomic_load_n(&ivars->cCompleted, __ATOMIC_RELAXED);
+        __atomic_store_n(&ivars->cCompleted, prev + 1ull, __ATOMIC_RELAXED);
     }
     if (freedSlot < kXVolumeRequestSlotCount) {
         // Pull allocCursor down toward the lowest freed slot so low-QD workloads
@@ -2624,7 +2734,17 @@ xVolumeDext::CompleteTaskBatchFromDaemon(const void * items, uint32_t count)
     uint8_t * arenaBase = __atomic_load_n(&ivars->arena, __ATOMIC_ACQUIRE);
     uint32_t batchCompleted = 0;
     uint32_t minFreedSlot = kXVolumeRequestSlotCount;
+    uint64_t clearMask[4] = {};
     for (uint32_t k = 0; k < count; k++) {
+        if (k + 1u < count) {
+            const uint32_t nextSlot = batch[k + 1u].slotIndex;
+            if (nextSlot < kXVolumeRequestSlotCount) {
+                __builtin_prefetch(&ivars->tasks[nextSlot], 1, 1);
+                if (arenaBase != nullptr && batch[k + 1u].dataLength > 0u) {
+                    __builtin_prefetch(arenaBase + ((uint64_t)nextSlot * kXVolumeSlotPayloadBytes), 0, 1);
+                }
+            }
+        }
         uint32_t freedSlot = kXVolumeRequestSlotCount;
         bool didComplete = false;
         CompleteTaskInternal(this, ivars, arenaBase,
@@ -2634,12 +2754,21 @@ xVolumeDext::CompleteTaskBatchFromDaemon(const void * items, uint32_t count)
                              batch[k].dataLength,
                              batch[k].senseLength,
                              &freedSlot,
-                             &didComplete);
+                             &didComplete,
+                             clearMask);
         if (didComplete) batchCompleted++;
         if (freedSlot < minFreedSlot) minFreedSlot = freedSlot;
     }
+    // Coalesce up to 32 per-slot busySlotMask bit clears into at most 4 word
+    // atomic RMWs, slashing cross-core contention with TryClaimFreeSlot.
+    for (uint32_t w = 0; w < 4u; w++) {
+        if (clearMask[w] != 0ull) {
+            __atomic_fetch_and(&ivars->busySlotMask[w], ~clearMask[w], __ATOMIC_RELEASE);
+        }
+    }
     if (batchCompleted > 0) {
-        __atomic_fetch_add(&ivars->cCompleted, batchCompleted, __ATOMIC_RELAXED);
+        const uint64_t prev = __atomic_load_n(&ivars->cCompleted, __ATOMIC_RELAXED);
+        __atomic_store_n(&ivars->cCompleted, prev + batchCompleted, __ATOMIC_RELAXED);
     }
     if (minFreedSlot < kXVolumeRequestSlotCount) {
         PullBackAllocCursor(ivars, minFreedSlot);
@@ -2647,9 +2776,10 @@ xVolumeDext::CompleteTaskBatchFromDaemon(const void * items, uint32_t count)
 }
 
 // Parks a task for the daemon. Takes `parallelRequest` by const reference to
-// avoid copying the ~120-byte DriverKit struct on every I/O. Uses the 256-bit
-// atomic occupancy bitmask (TryClaimFreeSlot) for O(1) slot allocation and a
-// single Dekker SEQ_CST fence covering both watchdog and wakeup notifications.
+// avoid copying the ~120-byte DriverKit struct on every I/O. Uses wait-free LSE
+// fetch_or on busySlotMask[4] for O(1) slot allocation, lock-free Seqlock +
+// Dekker geometry verification (zero geometryLock RMWs), and a lock-free SPSC
+// ring fast path (zero parkedLock RMWs) in steady-state I/O.
 static bool
 ParkTaskForDaemonImpl(xVolumeDext * ctrl,
                       xVolumeDext_IVars * ivars,
@@ -2659,13 +2789,30 @@ ParkTaskForDaemonImpl(xVolumeDext * ctrl,
                       uint32_t transferLength,
                       IOBufferMemoryDescriptor * dataMD,
                       uint8_t * dataPtr,
-                      uint64_t dataLen)
+                      uint64_t dataLen,
+                      uint8_t * preloadedArena = nullptr,
+                      uint64_t snapTargetGen = 0ull,
+                      uint64_t snapGeomSeq = ~0ull)
 {
-    uint8_t * arenaBase = __atomic_load_n(&ivars->arena, __ATOMIC_ACQUIRE);
+    uint8_t * arenaBase = preloadedArena != nullptr
+        ? preloadedArena
+        : __atomic_load_n(&ivars->arena, __ATOMIC_ACQUIRE);
     if (__builtin_expect(arenaBase == nullptr, 0)) {
         Log("ParkTaskForDaemon: no arena (daemon never connected)");
         return false;
     }
+
+#if !XVOLUME_DEXT_RAM_DISK
+    if (__builtin_expect(snapGeomSeq == ~0ull, 0)) {
+        uint32_t bs = 0;
+        uint64_t bc = 0;
+        bool present = false;
+        ReadGeometrySnapshotEx(ivars, &bs, &bc, &present, &snapTargetGen, &snapGeomSeq);
+        if (__builtin_expect(!present, 0)) {
+            return false;
+        }
+    }
+#endif
 
     const uint32_t start = __atomic_load_n(&ivars->allocCursor, __ATOMIC_RELAXED) &
                            (kXVolumeRequestSlotCount - 1);
@@ -2700,63 +2847,108 @@ ParkTaskForDaemonImpl(xVolumeDext * ctrl,
     t->transferLength   = transferLength;
     t->cdbLength        = parallelRequest.fCommandSize;
     memcpy(t->cdb, parallelRequest.fCommandDescriptorBlock, 16);
+    __atomic_store_n(&t->targetGen, snapTargetGen, __ATOMIC_RELAXED);
 
-    // Re-verify medium presence under geometryLock -> parkedLock before
-    // publishing kSlotParked so a concurrent UnpublishLUN / DisconnectDaemonSession
-    // on externalMethodQueue or Stop cannot leave an orphaned kSlotParked task
-    // stranded after AbortAllParkedTasks has already swept the table.
-    AcquireGeometryLock(&ivars->geometryLock);
-#if !XVOLUME_DEXT_RAM_DISK
-    if (__builtin_expect(!kMediumPresent, 0)) {
-        ReleaseGeometryLock(&ivars->geometryLock);
-        t->completion = nullptr;
-        if (completion != nullptr) completion->release();
-        t->dataMD  = nullptr;
-        t->dataPtr = nullptr;
-        t->dataLen = 0;
-        ReleaseSlotToFree(ivars, i, slotGen);
-        return false;
-    }
-#endif
-    __atomic_store_n(&t->targetGen, ivars->desiredGeneration, __ATOMIC_RELAXED);
-    AcquireGeometryLock(&ivars->parkedLock);
-    uint64_t head = __atomic_load_n(&ivars->parkedHead, __ATOMIC_RELAXED);
-    uint64_t tail = __atomic_load_n(&ivars->parkedTail, __ATOMIC_RELAXED);
-    if (__builtin_expect((tail - head) >= kParkedRingCapacity, 0)) {
-        // Compact stale (aborted / watchdog-failed) entries in place before
-        // appending. At most 255 other slots can currently be in kSlotParked,
-        // so compaction strictly frees >= 257 entries without dropping FIFO order.
-        uint64_t writePos = head;
-        for (uint64_t pos = head; pos < tail; pos++) {
-            ParkedRingEntry existing = ivars->parkedRing[pos & (kParkedRingCapacity - 1)];
-            if (existing.slotIndex < kXVolumeRequestSlotCount) {
-                ParkedTask * et = &ivars->tasks[existing.slotIndex];
-                if (SlotState(et) == kSlotParked &&
-                    __atomic_load_n(&et->taskTag, __ATOMIC_RELAXED) == existing.taskTag) {
-                    ivars->parkedRing[writePos & (kParkedRingCapacity - 1)] = existing;
-                    writePos++;
-                }
-            }
-        }
-        tail = writePos;
-        __atomic_store_n(&ivars->parkedTail, tail, __ATOMIC_RELEASE);
-    }
-    uint64_t assignedTag = ++ivars->nextTaskTag;
+    const uint64_t assignedTag = __atomic_load_n(&ivars->nextTaskTag, __ATOMIC_RELAXED) + 1ull;
+    __atomic_store_n(&ivars->nextTaskTag, assignedTag, __ATOMIC_RELAXED);
     __atomic_store_n(&t->taskTag, assignedTag, __ATOMIC_RELEASE);
     SlotStoreGen(t, slotGen, kSlotParked); // release: fields visible before state
-    ParkedRingEntry ringEntry = { assignedTag, i, 0 };
-    ivars->parkedRing[tail & (kParkedRingCapacity - 1)] = ringEntry;
-    __atomic_store_n(&ivars->parkedTail, tail + 1ull, __ATOMIC_RELEASE);
-    ReleaseGeometryLock(&ivars->parkedLock);
-    ReleaseGeometryLock(&ivars->geometryLock);
 
-    CountUp(&ivars->cParked);
+    // Dekker fence #1 (SEQ_CST): simultaneously orders
+    //  (1) producerInRing=1 before reading ringMaintenance
+    //  (2) busySlotMask + kSlotParked before reading geometrySeq (Dekker vs Unpublish/Stop)
+    //  (3) busySlotMask + kSlotParked before reading watchdogTimerArmed
+    // Checking geometrySeq BEFORE pushing to parkedRing guarantees no concurrent
+    // FetchPendingTaskBatch can pop this slot into kSlotFetched if we lost an
+    // UnpublishLUN or Stop race.
+    __atomic_store_n(&ivars->producerInRing, 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
-    // Single Dekker SEQ_CST fence covering BOTH:
-    // 1) busySlotMask/kSlotParked vs watchdogTimerArmed (RunWatchdogTick disarm)
-    // 2) parkedTail vs notifyArmed (ArmTaskNotification arm)
-    // In steady-state I/O both slow-edge checks live on a quiet cache line and
-    // skip virtual calls to ArmWatchdogIfNeeded / SignalTaskAvailableIfArmed.
+#if !XVOLUME_DEXT_RAM_DISK
+    while (__builtin_expect(__atomic_load_n(&ivars->geometrySeq, __ATOMIC_ACQUIRE) != snapGeomSeq, 0)) {
+        __atomic_store_n(&ivars->producerInRing, 0u, __ATOMIC_RELEASE);
+        AcquireGeometryLock(&ivars->geometryLock);
+        const bool stillPresent = kMediumPresent;
+        const uint64_t curGen = __atomic_load_n(&ivars->desiredGeneration, __ATOMIC_RELAXED);
+        const uint64_t curSeq = __atomic_load_n(&ivars->geometrySeq, __ATOMIC_RELAXED);
+        ReleaseGeometryLock(&ivars->geometryLock);
+        if (!stillPresent || curGen != snapTargetGen) {
+            if (SlotCASGen(t, slotGen, kSlotParked, kSlotParking)) {
+                t->completion = nullptr;
+                if (completion != nullptr) completion->release();
+                t->dataMD  = nullptr;
+                t->dataPtr = nullptr;
+                t->dataLen = 0;
+                ReleaseSlotToFree(ivars, i, slotGen);
+                return false;
+            }
+            // Abort/watchdog already claimed kSlotParked -> kSlotCompleting and
+            // owns completion delivery + dataMD release.
+            return true;
+        }
+        // Benign idempotent SetLUNGeometry with unchanged generation; re-arm
+        // producerInRing and re-verify geometrySeq.
+        snapGeomSeq = curSeq;
+        __atomic_store_n(&ivars->producerInRing, 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+#endif
+
+    bool pushedFast = false;
+    if (__builtin_expect(__atomic_load_n(&ivars->ringMaintenance, __ATOMIC_ACQUIRE) == 0u, 1)) {
+        const uint64_t tail = __atomic_load_n(&ivars->parkedTail, __ATOMIC_RELAXED);
+        uint64_t headSnap = ivars->cachedParkedHead;
+        if (__builtin_expect((tail - headSnap) >= kParkedRingCapacity, 0)) {
+            headSnap = __atomic_load_n(&ivars->parkedHead, __ATOMIC_ACQUIRE);
+            ivars->cachedParkedHead = headSnap;
+        }
+        if (__builtin_expect((tail - headSnap) < kParkedRingCapacity, 1)) {
+            ParkedRingEntry ringEntry = { assignedTag, i, 0 };
+            ivars->parkedRing[tail & (kParkedRingCapacity - 1)] = ringEntry;
+            __atomic_store_n(&ivars->parkedTail, tail + 1ull, __ATOMIC_RELEASE);
+            pushedFast = true;
+        }
+    }
+    __atomic_store_n(&ivars->producerInRing, 0u, __ATOMIC_RELEASE);
+
+    if (__builtin_expect(!pushedFast, 0)) {
+        EnterRingMaintenance(ivars);
+        if (SlotLoad(t) == MakeSlotWord(slotGen, kSlotParked)) {
+            uint64_t head = __atomic_load_n(&ivars->parkedHead, __ATOMIC_RELAXED);
+            uint64_t tail = __atomic_load_n(&ivars->parkedTail, __ATOMIC_RELAXED);
+            if ((tail - head) >= kParkedRingCapacity) {
+                // Compact stale (aborted / watchdog-failed) entries in place before
+                // appending. At most 255 other slots can currently be in kSlotParked,
+                // so compaction strictly frees >= 257 entries without dropping FIFO order.
+                uint64_t writePos = head;
+                for (uint64_t pos = head; pos < tail; pos++) {
+                    ParkedRingEntry existing = ivars->parkedRing[pos & (kParkedRingCapacity - 1)];
+                    if (existing.slotIndex < kXVolumeRequestSlotCount) {
+                        ParkedTask * et = &ivars->tasks[existing.slotIndex];
+                        if (SlotState(et) == kSlotParked &&
+                            __atomic_load_n(&et->taskTag, __ATOMIC_RELAXED) == existing.taskTag) {
+                            ivars->parkedRing[writePos & (kParkedRingCapacity - 1)] = existing;
+                            writePos++;
+                        }
+                    }
+                }
+                tail = writePos;
+                __atomic_store_n(&ivars->parkedTail, tail, __ATOMIC_RELEASE);
+            }
+            ivars->cachedParkedHead = head;
+            ParkedRingEntry ringEntry = { assignedTag, i, 0 };
+            ivars->parkedRing[tail & (kParkedRingCapacity - 1)] = ringEntry;
+            __atomic_store_n(&ivars->parkedTail, tail + 1ull, __ATOMIC_RELEASE);
+        }
+        LeaveRingMaintenance(ivars);
+    }
+
+    // Single-writer relaxed update on Default queue (zero atomic RMW).
+    const uint64_t prevParked = __atomic_load_n(&ivars->cParked, __ATOMIC_RELAXED);
+    __atomic_store_n(&ivars->cParked, prevParked + 1ull, __ATOMIC_RELAXED);
+
+    // Dekker fence #2 (SEQ_CST): orders parkedTail store before notifyArmed load
+    // (paired with ArmTaskNotification) and covers watchdogTimerArmed on slow path.
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(__atomic_load_n(&ivars->watchdogTimerArmed, __ATOMIC_ACQUIRE) == 0u, 0)) {
         ctrl->ArmWatchdogIfNeeded();
@@ -2847,7 +3039,9 @@ IMPL(xVolumeDext, UserProcessParallelTask)
     uint32_t lunBS = 0;
     uint64_t lunBC = 0;
     bool lunPresent = false;
-    ReadGeometrySnapshot(ivars, &lunBS, &lunBC, &lunPresent);
+    uint64_t lunTargetGen = 0;
+    uint64_t lunGeomSeq = 0;
+    ReadGeometrySnapshotEx(ivars, &lunBS, &lunBC, &lunPresent, &lunTargetGen, &lunGeomSeq);
 
 #if !XVOLUME_DEXT_RAM_DISK
     // Fast deferred path for READ(10/16), WRITE(10/16), and SYNCHRONIZE CACHE(10/16):
@@ -2861,8 +3055,9 @@ IMPL(xVolumeDext, UserProcessParallelTask)
             const uint32_t blocks = is16 ? GetBE32(&cdb[10])
                                          : (uint32_t)((cdb[7] << 8) | cdb[8]);
             const uint64_t length = (uint64_t)blocks * lunBS;
+            uint8_t * const arenaBase = __atomic_load_n(&ivars->arena, __ATOMIC_ACQUIRE);
             if (__builtin_expect(lba < lunBC && blocks <= (lunBC - lba) &&
-                                 __atomic_load_n(&ivars->arena, __ATOMIC_ACQUIRE) != nullptr &&
+                                 arenaBase != nullptr &&
                                  length <= avail && length <= maxTransferBytes &&
                                  length <= kXVolumeSlotPayloadBytes, 1)) {
                 const bool bufOk = (length == 0) || acquireDataBuffer();
@@ -2871,7 +3066,8 @@ IMPL(xVolumeDext, UserProcessParallelTask)
                     if (__builtin_expect(ParkTaskForDaemonImpl(
                             this, ivars, parallelRequest, completion,
                             isWrite ? kXVolumeDirectionWrite : kXVolumeDirectionRead,
-                            (uint32_t)length, dataMD, buf, length > 0 ? avail : 0), 1)) {
+                            (uint32_t)length, dataMD, buf, length > 0 ? avail : 0,
+                            arenaBase, lunTargetGen, lunGeomSeq), 1)) {
                         *response = kSCSIServiceResponse_Request_In_Process;
                         return kIOReturnSuccess;
                     }
@@ -2923,7 +3119,8 @@ IMPL(xVolumeDext, UserProcessParallelTask)
         } else if (op == 0x35 || op == 0x91) {
             if (__builtin_expect(ParkTaskForDaemonImpl(
                     this, ivars, parallelRequest, completion,
-                    kXVolumeDirectionNone, 0, nullptr, nullptr, 0), 1)) {
+                    kXVolumeDirectionNone, 0, nullptr, nullptr, 0,
+                    nullptr, lunTargetGen, lunGeomSeq), 1)) {
                 *response = kSCSIServiceResponse_Request_In_Process;
                 return kIOReturnSuccess;
             }

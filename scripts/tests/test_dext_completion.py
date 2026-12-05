@@ -189,11 +189,21 @@ struct xVolumeDext_IVars {
     uint64_t cWatchdogFail=0,cAborted=0,cZombieLate=0,cZombieExpired=0;
     uint8_t _padColdCounters[128]={};
 
-    // Group G: parked ring
-    uint32_t parkedLock=0;
-    uint64_t parkedHead=0;
+    // Group G1: producer-hot ring tail
     uint64_t parkedTail=0;
-    uint8_t _padRingCtrl[128]={};
+    uint64_t cachedParkedHead=0;
+    uint32_t producerInRing=0;
+    uint8_t _padRingProd[128]={};
+
+    // Group G2: consumer-hot ring head
+    uint64_t parkedHead=0;
+    uint32_t consumerInRing=0;
+    uint8_t _padRingCons[128]={};
+
+    // Group G3: cold ring maintenance
+    uint32_t parkedLock=0;
+    uint32_t ringMaintenance=0;
+    uint8_t _padRingMaint[128]={};
     ParkedRingEntry parkedRing[kParkedRingCapacity]={};
     uint8_t _padRingData[128]={};
 
@@ -1013,7 +1023,10 @@ class CompletionRegression(unittest.TestCase):
         for marker, prefix in [
             ("static inline void BeginGeometryWrite", "static inline void BeginGeometryWrite(xVolumeDext_IVars* ivars)\n"),
             ("static inline void EndGeometryWrite", "static inline void EndGeometryWrite(xVolumeDext_IVars* ivars)\n"),
-            ("static inline void ReadGeometrySnapshot", "static inline void ReadGeometrySnapshot(xVolumeDext_IVars* ivars,uint32_t* outBlockSize,uint64_t* outBlockCount,bool* outPresent)\n"),
+            ("static inline void ReadGeometrySnapshotEx", "static inline void ReadGeometrySnapshotEx(xVolumeDext_IVars* ivars,uint32_t* outBlockSize,uint64_t* outBlockCount,bool* outPresent,uint64_t* outTargetGen,uint64_t* outSeq)\n"),
+            ("static inline void ReadGeometrySnapshot(", "static inline void ReadGeometrySnapshot(xVolumeDext_IVars* ivars,uint32_t* outBlockSize,uint64_t* outBlockCount,bool* outPresent)\n"),
+            ("static inline void EnterRingMaintenance", "static inline void EnterRingMaintenance(xVolumeDext_IVars* ivars)\n"),
+            ("static inline void LeaveRingMaintenance", "static inline void LeaveRingMaintenance(xVolumeDext_IVars* ivars)\n"),
             ("static inline void ClearBusySlotBit", "static inline void ClearBusySlotBit(xVolumeDext_IVars* ivars,uint32_t index)\n"),
             ("static inline void ReleaseSlotToFree", "static inline void ReleaseSlotToFree(xVolumeDext_IVars* ivars,uint32_t index,uint64_t gen)\n"),
             ("static inline bool TryReclaimSlotToFree", "static inline bool TryReclaimSlotToFree(xVolumeDext_IVars* ivars,uint32_t index,uint64_t gen,uint32_t fromState)\n"),
@@ -1051,11 +1064,11 @@ class CompletionRegression(unittest.TestCase):
             ("xVolumeDext::FailParkedSlot(", "void xVolumeDext::FailParkedSlot(uint32_t index)\n"),
             ("xVolumeDext::AbortParkedTasksUpToGeneration", "void xVolumeDext::AbortParkedTasksUpToGeneration(uint64_t maxTargetGen,bool reclaimZombies,const char* reason)\n"),
             ("xVolumeDext::AbortAllParkedTasks", "void xVolumeDext::AbortAllParkedTasks(const char* reason)\n"),
-            ("CompleteTaskInternal(", "static void CompleteTaskInternal(xVolumeDext* ctrl,xVolumeDext_IVars* ivars,uint8_t* arenaBase,uint64_t taskTag,uint32_t slotHint,uint32_t scsiStatus,uint32_t dataLength,uint32_t senseLength,uint32_t* outFreedSlot,bool* outDidComplete)\n"),
+            ("CompleteTaskInternal(", "static void CompleteTaskInternal(xVolumeDext* ctrl,xVolumeDext_IVars* ivars,uint8_t* arenaBase,uint64_t taskTag,uint32_t slotHint,uint32_t scsiStatus,uint32_t dataLength,uint32_t senseLength,uint32_t* outFreedSlot,bool* outDidComplete,uint64_t* deferredClearMask=nullptr)\n"),
             ("xVolumeDext::CompleteTaskWithSlotHint", "void xVolumeDext::CompleteTaskWithSlotHint(uint64_t taskTag,uint32_t slotHint,uint32_t scsiStatus,uint32_t dataLength,uint32_t senseLength)\n"),
             ("xVolumeDext::CompleteTaskFromDaemonEx", "void xVolumeDext::CompleteTaskFromDaemonEx(uint64_t taskTag,uint32_t scsiStatus,uint32_t dataLength,uint32_t senseLength)\n"),
             ("xVolumeDext::CompleteTaskBatchFromDaemon", "void xVolumeDext::CompleteTaskBatchFromDaemon(const void* items,uint32_t count)\n"),
-            ("ParkTaskForDaemonImpl(", "static bool ParkTaskForDaemonImpl(xVolumeDext* ctrl,xVolumeDext_IVars* ivars,const SCSIUserParallelTask& parallelRequest,OSAction* completion,uint32_t direction,uint32_t transferLength,IOBufferMemoryDescriptor* dataMD,uint8_t* dataPtr,uint64_t dataLen)\n"),
+            ("ParkTaskForDaemonImpl(", "static bool ParkTaskForDaemonImpl(xVolumeDext* ctrl,xVolumeDext_IVars* ivars,const SCSIUserParallelTask& parallelRequest,OSAction* completion,uint32_t direction,uint32_t transferLength,IOBufferMemoryDescriptor* dataMD,uint8_t* dataPtr,uint64_t dataLen,uint8_t* preloadedArena=nullptr,uint64_t snapTargetGen=0ull,uint64_t snapGeomSeq=~0ull)\n"),
             ("IMPL(xVolumeDext, UserProcessParallelTask)", "int xVolumeDext::UserProcessParallelTask(SCSIUserParallelTask parallelRequest,uint32_t* response,OSAction* completion)\n"),
             ("xVolumeDext::ParkTaskForDaemon", "bool xVolumeDext::ParkTaskForDaemon(SCSIUserParallelTask parallelRequest,OSAction* completion,uint32_t direction,uint32_t transferLength,IOBufferMemoryDescriptor* dataMD,uint8_t* dataPtr,uint64_t dataLen)\n"),
         ]:
@@ -1431,11 +1444,21 @@ struct xVolumeDext_IVars {
     uint64_t cWatchdogFail=0,cAborted=0,cZombieLate=0,cZombieExpired=0;
     uint8_t _padColdCounters[128]={};
 
-    // Group G: parked ring
-    uint32_t parkedLock=0;
-    uint64_t parkedHead=0;
+    // Group G1: producer-hot ring tail
     uint64_t parkedTail=0;
-    uint8_t _padRingCtrl[128]={};
+    uint64_t cachedParkedHead=0;
+    uint32_t producerInRing=0;
+    uint8_t _padRingProd[128]={};
+
+    // Group G2: consumer-hot ring head
+    uint64_t parkedHead=0;
+    uint32_t consumerInRing=0;
+    uint8_t _padRingCons[128]={};
+
+    // Group G3: cold ring maintenance
+    uint32_t parkedLock=0;
+    uint32_t ringMaintenance=0;
+    uint8_t _padRingMaint[128]={};
     ParkedRingEntry parkedRing[kParkedRingCapacity]={};
     uint8_t _padRingData[128]={};
 
@@ -1587,7 +1610,10 @@ struct xVolumeUserClient : IOUserClient {
         for marker, prefix in [
             ("static inline void BeginGeometryWrite", "static inline void BeginGeometryWrite(xVolumeDext_IVars* ivars)\n"),
             ("static inline void EndGeometryWrite", "static inline void EndGeometryWrite(xVolumeDext_IVars* ivars)\n"),
-            ("static inline void ReadGeometrySnapshot", "static inline void ReadGeometrySnapshot(xVolumeDext_IVars* ivars,uint32_t* outBlockSize,uint64_t* outBlockCount,bool* outPresent)\n"),
+            ("static inline void ReadGeometrySnapshotEx", "static inline void ReadGeometrySnapshotEx(xVolumeDext_IVars* ivars,uint32_t* outBlockSize,uint64_t* outBlockCount,bool* outPresent,uint64_t* outTargetGen,uint64_t* outSeq)\n"),
+            ("static inline void ReadGeometrySnapshot(", "static inline void ReadGeometrySnapshot(xVolumeDext_IVars* ivars,uint32_t* outBlockSize,uint64_t* outBlockCount,bool* outPresent)\n"),
+            ("static inline void EnterRingMaintenance", "static inline void EnterRingMaintenance(xVolumeDext_IVars* ivars)\n"),
+            ("static inline void LeaveRingMaintenance", "static inline void LeaveRingMaintenance(xVolumeDext_IVars* ivars)\n"),
             ("static inline void ClearBusySlotBit", "static inline void ClearBusySlotBit(xVolumeDext_IVars* ivars,uint32_t index)\n"),
             ("static inline void ReleaseSlotToFree", "static inline void ReleaseSlotToFree(xVolumeDext_IVars* ivars,uint32_t index,uint64_t gen)\n"),
             ("static inline bool TryReclaimSlotToFree", "static inline bool TryReclaimSlotToFree(xVolumeDext_IVars* ivars,uint32_t index,uint64_t gen,uint32_t fromState)\n"),
@@ -1629,11 +1655,11 @@ struct xVolumeUserClient : IOUserClient {
             ("FinishClaimedAbortBatch(", "static void FinishClaimedAbortBatch(xVolumeDext* ctrl, xVolumeDext_IVars* ivars, const ClaimedAbortBatch& batch)\n"),
             ("ClaimAndScheduleParkedAbort(", "static uint32_t ClaimAndScheduleParkedAbort(xVolumeDext* ctrl, xVolumeDext_IVars* ivars, uint64_t targetID, uint64_t lun, uint64_t controllerTaskID)\n"),
             ("xVolumeDext::AbortParkedTasksFor", "uint32_t xVolumeDext::AbortParkedTasksFor(uint64_t targetID, uint64_t lun)\n"),
-            ("CompleteTaskInternal(", "static void CompleteTaskInternal(xVolumeDext* ctrl,xVolumeDext_IVars* ivars,uint8_t* arenaBase,uint64_t taskTag,uint32_t slotHint,uint32_t scsiStatus,uint32_t dataLength,uint32_t senseLength,uint32_t* outFreedSlot,bool* outDidComplete)\n"),
+            ("CompleteTaskInternal(", "static void CompleteTaskInternal(xVolumeDext* ctrl,xVolumeDext_IVars* ivars,uint8_t* arenaBase,uint64_t taskTag,uint32_t slotHint,uint32_t scsiStatus,uint32_t dataLength,uint32_t senseLength,uint32_t* outFreedSlot,bool* outDidComplete,uint64_t* deferredClearMask=nullptr)\n"),
             ("xVolumeDext::CompleteTaskWithSlotHint", "void xVolumeDext::CompleteTaskWithSlotHint(uint64_t taskTag,uint32_t slotHint,uint32_t scsiStatus,uint32_t dataLength,uint32_t senseLength)\n"),
             ("xVolumeDext::CompleteTaskFromDaemonEx", "void xVolumeDext::CompleteTaskFromDaemonEx(uint64_t taskTag,uint32_t scsiStatus,uint32_t dataLength,uint32_t senseLength)\n"),
             ("xVolumeDext::CompleteTaskBatchFromDaemon", "void xVolumeDext::CompleteTaskBatchFromDaemon(const void* items,uint32_t count)\n"),
-            ("ParkTaskForDaemonImpl(", "static bool ParkTaskForDaemonImpl(xVolumeDext* ctrl,xVolumeDext_IVars* ivars,const SCSIUserParallelTask& parallelRequest,OSAction* completion,uint32_t direction,uint32_t transferLength,IOBufferMemoryDescriptor* dataMD,uint8_t* dataPtr,uint64_t dataLen)\n"),
+            ("ParkTaskForDaemonImpl(", "static bool ParkTaskForDaemonImpl(xVolumeDext* ctrl,xVolumeDext_IVars* ivars,const SCSIUserParallelTask& parallelRequest,OSAction* completion,uint32_t direction,uint32_t transferLength,IOBufferMemoryDescriptor* dataMD,uint8_t* dataPtr,uint64_t dataLen,uint8_t* preloadedArena=nullptr,uint64_t snapTargetGen=0ull,uint64_t snapGeomSeq=~0ull)\n"),
             ("IMPL(xVolumeDext, UserProcessParallelTask)", "int IMPL(xVolumeDext, UserProcessParallelTask)\n"),
             ("IMPL(xVolumeDext, UserAbortTaskRequest)", "int IMPL(xVolumeDext, UserAbortTaskRequest)\n"),
             ("IMPL(xVolumeDext, UserAbortTaskSetRequest)", "int IMPL(xVolumeDext, UserAbortTaskSetRequest)\n"),
@@ -2368,7 +2394,7 @@ int main() {
         for (int w = 0; w < 4; ++w) assert(ctrl.ivars->busySlotMask[w] == 0ull);
     }
 
-    // 4. Idle CopyStats O(1) bitmask census
+    // 4. Idle CopyStats O(1) bitmask census & lock-free idle FetchTaskBatch
     {
         constexpr uint64_t kCalls = 100000;
         uint64_t st[kXVolumeStatsScalarCount]{};
@@ -2380,6 +2406,17 @@ int main() {
         double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / kCalls;
         assert(st[kXVolumeStatsInflight] == 0 && st[kXVolumeStatsZombies] == 0);
         std::printf("microbench idle CopyStats: %.1f ns/call\n", ns);
+
+        auto t2 = std::chrono::steady_clock::now();
+        for (uint64_t i = 0; i < kCalls; ++i) {
+            IOUserClientMethodArguments fArgs{};
+            fArgs.structureOutputMaximumSize = sizeof(XVolumeFetchBatchOutput);
+            assert(daemon.ExternalMethod(kXVolumeUserClientFetchTaskBatch, &fArgs, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+            fArgs.structureOutput->release();
+        }
+        auto t3 = std::chrono::steady_clock::now();
+        double fns = std::chrono::duration<double, std::nano>(t3 - t2).count() / kCalls;
+        std::printf("microbench idle FetchTaskBatch: %.1f ns/call\n", fns);
     }
 
     assert(daemon.Stop_Impl(&ctrl) == kIOReturnSuccess);
@@ -2408,6 +2445,202 @@ int main() {
             run_res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=45)
             self.assertEqual(run_res.returncode, 0, run_res.stdout + run_res.stderr)
             print(run_res.stdout, end="")
+
+    def test_real_cpp_r2_batched_mask_ring_maintenance_and_dekker(self) -> None:
+        r2_main = r'''
+int main() {
+    OSString exactBundle(kXVolumeDextBundleID);
+    OSArray allowedList{&exactBundle};
+    OSDictionary validEnts(kXVolumeUserClientAccessEntitlementKey, &allowedList);
+
+    xVolumeDext ctrl;
+    ctrl.ivars->softwareIOEnabled = true;
+    ctrl.ivars->effectiveMaxSegmentBytes = 1024u * 1024u;
+    ctrl.ivars->effectiveDMAAlignmentBytes = 4u;
+    auto* arenaMD = ctrl.CopyPayloadArena();
+    assert(arenaMD != nullptr);
+    arenaMD->release();
+
+    std::vector<IOBufferMemoryDescriptor> bufPool(256);
+    std::vector<OSAction> actPool(256);
+    ctrl.bufferProvider = [&](uint64_t tid, IOBufferMemoryDescriptor** out) -> int {
+        *out = &bufPool[tid & 255];
+        return kIOReturnSuccess;
+    };
+
+    const uint64_t epoch1 = ctrl.BeginDaemonSessionEpoch();
+    assert(ctrl.SetLUNGeometryForEpoch(epoch1, 4096, 65536));
+
+    SCSIUserParallelTask readReq{};
+    readReq.fTargetID = kVirtualTargetID;
+    readReq.fCommandSize = 16;
+    readReq.fCommandDescriptorBlock[0] = 0x88;
+    PutBE32(&readReq.fCommandDescriptorBlock[10], 1);
+    readReq.fRequestedTransferCount = 4096;
+
+    // 1. Fill all 256 slots across all 4 busySlotMask words, fetch all 256,
+    //    then complete 8 boundary slots spanning words 0..3 ({0,63,64,127,128,191,192,255})
+    //    in ONE CompleteTaskBatchFromDaemon call and verify exact bitmask state.
+    XVolumeFetchBatchItem allItems[256]{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        readReq.fControllerTaskIdentifier = i + 1;
+        uint32_t resp = 0;
+        assert(ctrl.UserProcessParallelTask(readReq, &resp, &actPool[i]) == kIOReturnSuccess);
+    }
+    for (int w = 0; w < 4; ++w) {
+        assert(ctrl.ivars->busySlotMask[w] == ~0ull);
+    }
+    uint32_t fetchedTotal = 0;
+    while (fetchedTotal < 256) {
+        uint32_t n = ctrl.FetchPendingTaskBatch(&allItems[fetchedTotal], 32);
+        assert(n > 0);
+        fetchedTotal += n;
+    }
+    assert(fetchedTotal == 256);
+    assert(!ctrl.HasPendingTasks());
+
+    XVolumeFetchBatchItem bySlot[256]{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        assert(allItems[i].slotIndex < 256);
+        bySlot[allItems[i].slotIndex] = allItems[i];
+    }
+
+    const uint32_t boundarySlots[8] = {0, 63, 64, 127, 128, 191, 192, 255};
+    XVolumeCompleteBatchItem boundaryComp[8]{};
+    for (uint32_t i = 0; i < 8; ++i) {
+        const auto& it = bySlot[boundarySlots[i]];
+        boundaryComp[i] = {it.taskTag, it.slotIndex, 0, 4096, 0};
+    }
+    ctrl.CompleteTaskBatchFromDaemon(boundaryComp, 8);
+
+    const uint64_t expectedWordMask = ~((1ull << 0) | (1ull << 63));
+    for (int w = 0; w < 4; ++w) {
+        assert(ctrl.ivars->busySlotMask[w] == expectedWordMask);
+    }
+    // Complete remaining 248 slots in batches of 32.
+    XVolumeCompleteBatchItem restComp[32]{};
+    uint32_t rc = 0;
+    for (uint32_t s = 0; s < 256; ++s) {
+        if ((s & 63) == 0 || (s & 63) == 63) continue;
+        restComp[rc++] = {bySlot[s].taskTag, bySlot[s].slotIndex, 0, 4096, 0};
+        if (rc == 32) {
+            ctrl.CompleteTaskBatchFromDaemon(restComp, rc);
+            rc = 0;
+        }
+    }
+    if (rc > 0) ctrl.CompleteTaskBatchFromDaemon(restComp, rc);
+    for (int w = 0; w < 4; ++w) {
+        assert(ctrl.ivars->busySlotMask[w] == 0ull);
+    }
+
+    // 2. Exercise cold ringMaintenance fallback path in ParkTaskForDaemon and
+    //    FetchPendingTaskBatch, plus AbortParkedTasksUpToGeneration(~0ull) reset.
+    __atomic_store_n(&ctrl.ivars->ringMaintenance, 1u, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < 8; ++i) {
+        readReq.fControllerTaskIdentifier = 1000 + i;
+        uint32_t resp = 0;
+        assert(ctrl.UserProcessParallelTask(readReq, &resp, &actPool[i]) == kIOReturnSuccess);
+    }
+    assert(ctrl.HasPendingTasks());
+    XVolumeFetchBatchItem coldFetched[4]{};
+    assert(ctrl.FetchPendingTaskBatch(coldFetched, 4) == 4);
+    for (uint32_t i = 0; i < 4; ++i) {
+        ctrl.CompleteTaskWithSlotHint(coldFetched[i].taskTag, coldFetched[i].slotIndex, 0, 4096, 0);
+    }
+    __atomic_store_n(&ctrl.ivars->ringMaintenance, 0u, __ATOMIC_RELEASE);
+
+    // Abort remaining 4 parked tasks via full maintenance barrier.
+    ctrl.AbortParkedTasksUpToGeneration(~0ull, false, "r2-test-abort");
+    assert(!ctrl.HasPendingTasks());
+    assert(__atomic_load_n(&ctrl.ivars->parkedHead, __ATOMIC_ACQUIRE) == 0);
+    assert(__atomic_load_n(&ctrl.ivars->parkedTail, __ATOMIC_ACQUIRE) == 0);
+    assert(__atomic_load_n(&ctrl.ivars->ringMaintenance, __ATOMIC_ACQUIRE) == 0);
+    for (int w = 0; w < 4; ++w) {
+        assert(ctrl.ivars->busySlotMask[w] == 0ull);
+    }
+
+    // 3. Dekker geometrySeq unpublish -> reject -> republish -> accept cycle.
+    const uint64_t seqBefore = __atomic_load_n(&ctrl.ivars->geometrySeq, __ATOMIC_ACQUIRE);
+    ctrl.UnpublishLUNForEpoch(epoch1);
+    assert(__atomic_load_n(&ctrl.ivars->geometrySeq, __ATOMIC_ACQUIRE) > seqBefore);
+    {
+        readReq.fControllerTaskIdentifier = 2001;
+        uint32_t resp = 0;
+        assert(ctrl.UserProcessParallelTask(readReq, &resp, &actPool[0]) == kIOReturnSuccess);
+        assert(!ctrl.HasPendingTasks());
+    }
+    const uint64_t epoch2 = ctrl.BeginDaemonSessionEpoch();
+    assert(ctrl.SetLUNGeometryForEpoch(epoch2, 4096, 65536));
+    {
+        readReq.fControllerTaskIdentifier = 2002;
+        uint32_t resp = 0;
+        assert(ctrl.UserProcessParallelTask(readReq, &resp, &actPool[0]) == kIOReturnSuccess);
+        assert(ctrl.HasPendingTasks());
+        XVolumeFetchBatchItem one{};
+        assert(ctrl.FetchPendingTaskBatch(&one, 1) == 1);
+        ctrl.CompleteTaskWithSlotHint(one.taskTag, one.slotIndex, 0, 4096, 0);
+    }
+    for (int w = 0; w < 4; ++w) {
+        assert(ctrl.ivars->busySlotMask[w] == 0ull);
+    }
+
+    // 4. Verify Stop_Impl + fresh UserClient data-plane owner handoff never
+    //    resurrects stale owner token after ExternalMethod on stopped client.
+    xVolumeUserClient uc1;
+    assert(uc1.init());
+    uc1.entitlementResponse = &validEnts;
+    assert(uc1.Start_Impl(&ctrl) == kIOReturnSuccess);
+    IOMemoryDescriptor* m1 = nullptr;
+    uint64_t opts1 = 0;
+    assert(uc1.CopyClientMemoryForType_Impl(kXVolumeUserClientSetRingBuffer, &opts1, &m1) == kIOReturnSuccess);
+    assert(m1 != nullptr);
+    assert(uc1.Stop_Impl(&ctrl) == kIOReturnSuccess);
+    assert(__atomic_load_n(&ctrl.ivars->dataPlaneOwner, __ATOMIC_ACQUIRE) == 0);
+    // Calling ExternalMethod on stopped uc1 must fail closed and keep dataPlaneOwner == 0.
+    {
+        IOUserClientMethodArguments fArgs{};
+        fArgs.structureOutputMaximumSize = sizeof(XVolumeFetchBatchOutput);
+        assert(uc1.ExternalMethod(kXVolumeUserClientFetchTaskBatch, &fArgs, nullptr, nullptr, nullptr) != kIOReturnSuccess);
+        assert(__atomic_load_n(&ctrl.ivars->dataPlaneOwner, __ATOMIC_ACQUIRE) == 0);
+    }
+    m1->release();
+    if (uc1.boundQueue) uc1.boundQueue->release();
+    uc1.free();
+
+    xVolumeUserClient uc2;
+    assert(uc2.init());
+    uc2.entitlementResponse = &validEnts;
+    assert(uc2.Start_Impl(&ctrl) == kIOReturnSuccess);
+    IOMemoryDescriptor* m2 = nullptr;
+    uint64_t opts2 = 0;
+    assert(uc2.CopyClientMemoryForType_Impl(kXVolumeUserClientSetRingBuffer, &opts2, &m2) == kIOReturnSuccess);
+    assert(m2 != nullptr);
+    assert(uc2.Stop_Impl(&ctrl) == kIOReturnSuccess);
+    m2->release();
+    if (uc2.boundQueue) uc2.boundQueue->release();
+    uc2.free();
+    assert(ctrl.retains.load() == ctrl.releases.load());
+    return 0;
+}
+'''
+        cpp_src = self._assemble_userclient_dext_cpp(r2_main)
+        with tempfile.TemporaryDirectory(prefix="dext-uc-r2-") as directory:
+            path = pathlib.Path(directory)
+            cpp = path / "r2.cpp"
+            exe = path / "r2"
+            cpp.write_text(cpp_src)
+            compile_res = subprocess.run([
+                "/usr/bin/clang++", "-std=c++17", "-O1", "-g", "-pthread",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                "-DXVOLUME_HAS_COPY_DATA_BUFFER=0",
+                "-DXVOLUME_HAS_27_2_DATA_BUFFER=1",
+                "-DXVOLUME_TEAM_PINNED_USERCLIENT=0",
+                "-I", str(REPO / "apps/xVolumeDext"),
+                str(cpp), "-o", str(exe),
+            ], capture_output=True, text=True, timeout=40)
+            self.assertEqual(compile_res.returncode, 0, compile_res.stderr)
+            run_res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=45)
+            self.assertEqual(run_res.returncode, 0, run_res.stdout + run_res.stderr)
 
 
 if __name__ == "__main__":

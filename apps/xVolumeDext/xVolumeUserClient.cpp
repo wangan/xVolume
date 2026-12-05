@@ -452,35 +452,39 @@ xVolumeUserClient::ExternalMethod(
     OSObject * target,
     void * reference)
 {
-    if (ivars->sessionStopped || !ivars->clientAuthorized || ivars->controller == nullptr) {
+    xVolumeDext * const ctrl = ivars->controller;
+    if (__builtin_expect(ivars->sessionStopped || !ivars->clientAuthorized || ctrl == nullptr, 0)) {
         Log("ExternalMethod(%llu): rejecting unauthorized or unattached client", selector);
         return kIOReturnNotPermitted;
     }
     const bool isHotDataPlaneSelector =
-        (selector == kXVolumeUserClientGetStats) ||
-        (selector == kXVolumeUserClientFetchTask) ||
-        (selector == kXVolumeUserClientCompleteTask) ||
         (selector == kXVolumeUserClientFetchTaskBatch) ||
         (selector == kXVolumeUserClientCompleteTaskBatch) ||
-        (selector == kXVolumeUserClientArmTaskNotify);
+        (selector == kXVolumeUserClientArmTaskNotify) ||
+        (selector == kXVolumeUserClientGetStats) ||
+        (selector == kXVolumeUserClientFetchTask) ||
+        (selector == kXVolumeUserClientCompleteTask);
+    const bool holdsSession = ivars->holdsDaemonSession;
     const bool requiresEntitlementReverify =
-        !isHotDataPlaneSelector || !ivars->holdsDaemonSession;
-    if (requiresEntitlementReverify && !VerifyTrustedPeerEntitlements(this)) {
+        !isHotDataPlaneSelector || !holdsSession;
+    if (__builtin_expect(requiresEntitlementReverify, 0) && !VerifyTrustedPeerEntitlements(this)) {
         ivars->clientAuthorized = false;
         Log("ExternalMethod(%llu): peer entitlement re-verification failed", selector);
         return kIOReturnNotPermitted;
     }
-    if (arguments == nullptr) {
+    if (__builtin_expect(arguments == nullptr, 0)) {
         return kIOReturnBadArgument;
     }
 
-    // Fail-closed lock-free ownership pre-check for all non-GetStats selectors:
-    // ClaimDataOwnerForClient takes a read-only acquire load fast path when this
-    // client already owns the data plane, avoiding spinlock RMWs on CompleteTaskBatch
-    // and collapsing double sessionLock acquisitions on FetchTaskBatch / ArmTaskNotify.
+    // Fail-closed lock-free ownership pre-check for all non-GetStats selectors.
+    // `holdsDaemonSession` is only set true under sessionLock AFTER
+    // CopyClientMemoryForType wins ClaimDataOwnerForClient, and is cleared
+    // under sessionLock in Stop() before dataPlaneOwner is released. Checking
+    // holdsSession here (without calling ClaimDataOwnerForClient unlocked)
+    // avoids both a virtual call on hot data-plane RPCs and any post-Stop
+    // 0 -> ownerToken resurrection race.
     if (selector != kXVolumeUserClientGetStats && selector < kXVolumeUserClientMethodCount) {
-        if (__builtin_expect(ivars->sessionStopped || !ivars->clientAuthorized ||
-                             !ivars->holdsDaemonSession || !ClaimDataOwnerForClient(ivars, this), 0)) {
+        if (__builtin_expect(!holdsSession, 0)) {
             return kIOReturnNotPermitted;
         }
     }
@@ -488,8 +492,8 @@ xVolumeUserClient::ExternalMethod(
     switch (selector) {
 #if defined(xVolumeDext_h)
         case kXVolumeUserClientFetchTaskBatch: {
-            if (arguments->structureOutputDescriptor != nullptr ||
-                arguments->structureInputDescriptor != nullptr) {
+            if (__builtin_expect(arguments->structureOutputDescriptor != nullptr ||
+                                 arguments->structureInputDescriptor != nullptr, 0)) {
                 return kIOReturnBadArgument;
             }
             uint32_t maxItems = kXVolumeBatchMaxItems;
@@ -511,27 +515,23 @@ xVolumeUserClient::ExternalMethod(
             const size_t headerBytes = offsetof(XVolumeFetchBatchOutput, items);
             const size_t maxOutputBytes = headerBytes +
                 (size_t)maxItems * sizeof(XVolumeFetchBatchItem);
-            if (arguments->structureOutputMaximumSize < maxOutputBytes) {
+            if (__builtin_expect(arguments->structureOutputMaximumSize < maxOutputBytes, 0)) {
                 return kIOReturnBadArgument;
             }
 
-            // Fast idle path before allocating OSData: avoids any heap allocation
-            // (and succeeds even under OOM) when parkedRing is empty.
-            if (!ivars->controller->HasPendingTasks() && ivars->emptyBatchData != nullptr) {
-                AcquireClientSessionLock(&ivars->sessionLock);
+            // Lock-free fast idle path before allocating OSData: avoids both heap
+            // allocation and sessionLock RMWs when parkedRing is empty. emptyBatchData
+            // is immutable from Start() through free().
+            if (!ctrl->HasPendingTasks() && ivars->emptyBatchData != nullptr) {
+                OSData * emptyData = ivars->emptyBatchData;
+                emptyData->retain();
                 if (__builtin_expect(ivars->sessionStopped || !ivars->clientAuthorized ||
-                                     !ivars->holdsDaemonSession || !ClaimDataOwnerForClient(ivars, this), 0)) {
-                    ReleaseClientSessionLock(&ivars->sessionLock);
+                                     !ivars->holdsDaemonSession, 0)) {
+                    emptyData->release();
                     return kIOReturnNotPermitted;
                 }
-                if (!ivars->controller->HasPendingTasks() && ivars->emptyBatchData != nullptr) {
-                    OSData * emptyData = ivars->emptyBatchData;
-                    emptyData->retain();
-                    ReleaseClientSessionLock(&ivars->sessionLock);
-                    arguments->structureOutput = emptyData;
-                    return kIOReturnSuccess;
-                }
-                ReleaseClientSessionLock(&ivars->sessionLock);
+                arguments->structureOutput = emptyData;
+                return kIOReturnSuccess;
             }
 
             // Pre-allocate OSData BEFORE popping tasks from parkedRing so transient
@@ -543,13 +543,13 @@ xVolumeUserClient::ExternalMethod(
             XVolumeFetchBatchOutput out;
             AcquireClientSessionLock(&ivars->sessionLock);
             if (__builtin_expect(ivars->sessionStopped || !ivars->clientAuthorized ||
-                                 !ivars->holdsDaemonSession || !ClaimDataOwnerForClient(ivars, this), 0)) {
+                                 !ivars->holdsDaemonSession, 0)) {
                 ReleaseClientSessionLock(&ivars->sessionLock);
                 OSSafeReleaseNULL(outData);
                 return kIOReturnNotPermitted;
             }
-            out.count = ivars->controller->FetchPendingTaskBatch(out.items, maxItems);
-            if (out.count == 0 && ivars->emptyBatchData != nullptr) {
+            out.count = ctrl->FetchPendingTaskBatch(out.items, maxItems);
+            if (__builtin_expect(out.count == 0, 0) && ivars->emptyBatchData != nullptr) {
                 OSData * emptyData = ivars->emptyBatchData;
                 emptyData->retain();
                 ReleaseClientSessionLock(&ivars->sessionLock);
@@ -564,7 +564,7 @@ xVolumeUserClient::ExternalMethod(
                 (size_t)out.count * sizeof(XVolumeFetchBatchItem);
             if (__builtin_expect(!outData->appendBytes(&out, actualBytes), 0)) {
                 OSSafeReleaseNULL(outData);
-                ivars->controller->AbortFetchedTaskBatch(out.items, out.count);
+                ctrl->AbortFetchedTaskBatch(out.items, out.count);
                 return kIOReturnNoMemory;
             }
             arguments->structureOutput = outData;
@@ -572,27 +572,27 @@ xVolumeUserClient::ExternalMethod(
         }
 
         case kXVolumeUserClientCompleteTaskBatch: {
-            if (arguments->structureInputDescriptor != nullptr ||
-                arguments->structureInput == nullptr) {
+            if (__builtin_expect(arguments->structureInputDescriptor != nullptr ||
+                                 arguments->structureInput == nullptr, 0)) {
                 return kIOReturnBadArgument;
             }
             const size_t inLen = arguments->structureInput->getLength();
             const size_t headerBytes = offsetof(XVolumeCompleteBatchInput, items);
-            if (inLen < headerBytes) {
+            if (__builtin_expect(inLen < headerBytes, 0)) {
                 return kIOReturnBadArgument;
             }
             const XVolumeCompleteBatchInput * in = static_cast<const XVolumeCompleteBatchInput *>(
                 arguments->structureInput->getBytesNoCopy());
-            if (in == nullptr || in->count > kXVolumeBatchMaxItems) {
+            if (__builtin_expect(in == nullptr || in->count > kXVolumeBatchMaxItems, 0)) {
                 return kIOReturnBadArgument;
             }
             const size_t requiredBytes = headerBytes +
                 (size_t)in->count * sizeof(XVolumeCompleteBatchItem);
-            if (inLen < requiredBytes) {
+            if (__builtin_expect(inLen < requiredBytes, 0)) {
                 return kIOReturnBadArgument;
             }
-            if (in->count > 0) {
-                ivars->controller->CompleteTaskBatchFromDaemon(in->items, in->count);
+            if (__builtin_expect(in->count > 0, 1)) {
+                ctrl->CompleteTaskBatchFromDaemon(in->items, in->count);
             }
             return kIOReturnSuccess;
         }
@@ -683,11 +683,7 @@ xVolumeUserClient::ExternalMethod(
             if (ivars->sessionStopped || !ivars->clientAuthorized) {
                 return kIOReturnNotPermitted;
             }
-            uint64_t stats[kXVolumeStatsScalarCount] = {};
-            ivars->controller->CopyStats(stats, kXVolumeStatsScalarCount);
-            for (uint32_t i = 0; i < kXVolumeStatsScalarCount; i++) {
-                arguments->scalarOutput[i] = stats[i];
-            }
+            ctrl->CopyStats(arguments->scalarOutput, kXVolumeStatsScalarCount);
             arguments->scalarOutputCount = kXVolumeStatsScalarCount;
             return kIOReturnSuccess;
         }

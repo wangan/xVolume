@@ -31,8 +31,11 @@ struct SegmentedLRU<Key: Hashable> {
     private var protectedList = List()
     let protectedCapacity: Int
 
-    init(protectedCapacity: Int) {
+    init(protectedCapacity: Int, initialCapacity: Int = 0) {
         self.protectedCapacity = max(0, protectedCapacity)
+        if initialCapacity > 0 {
+            nodes.reserveCapacity(initialCapacity)
+        }
     }
 
     var count: Int { nodes.count }
@@ -46,12 +49,18 @@ struct SegmentedLRU<Key: Hashable> {
 
     mutating func hit(_ key: Key) {
         if protectedList.head == key { return }
-        guard nodes[key] != nil else { return }
-        unlink(key)
-        pushFront(key, .protected)
+        guard let existing = nodes[key] else { return }
+        // Re-link in place without removing/re-inserting `key` in `nodes`
+        // (avoids 2 dictionary hash-table mutations on every non-head hit).
+        detachLocked(key, existing)
+        attachFrontExisting(key, .protected)
         while protectedList.count > protectedCapacity, let oldest = protectedList.tail {
-            unlink(oldest)
-            pushFront(oldest, .probation)
+            if let oldNode = nodes[oldest] {
+                detachLocked(oldest, oldNode)
+                attachFrontExisting(oldest, .probation)
+            } else {
+                break
+            }
         }
     }
 
@@ -70,7 +79,17 @@ struct SegmentedLRU<Key: Hashable> {
         }
     }
 
-    private mutating func pushFront(_ key: Key, _ segment: Segment) {
+    private mutating func detachLocked(_ key: Key, _ node: Node) {
+        if let prev = node.prev { nodes[prev]?.next = node.next }
+        if let next = node.next { nodes[next]?.prev = node.prev }
+        withList(node.segment) { list in
+            if list.head == key { list.head = node.next }
+            if list.tail == key { list.tail = node.prev }
+            list.count -= 1
+        }
+    }
+
+    private mutating func attachFrontExisting(_ key: Key, _ segment: Segment) {
         let oldHead = withList(segment) { $0.head }
         nodes[key] = Node(prev: nil, next: oldHead, segment: segment)
         if let oldHead { nodes[oldHead]?.prev = key }
@@ -81,15 +100,13 @@ struct SegmentedLRU<Key: Hashable> {
         }
     }
 
+    private mutating func pushFront(_ key: Key, _ segment: Segment) {
+        attachFrontExisting(key, segment)
+    }
+
     /// Take `key` out of its list and forget it.
     private mutating func unlink(_ key: Key) {
         guard let node = nodes.removeValue(forKey: key) else { return }
-        if let prev = node.prev { nodes[prev]?.next = node.next }
-        if let next = node.next { nodes[next]?.prev = node.prev }
-        withList(node.segment) { list in
-            if list.head == key { list.head = node.next }
-            if list.tail == key { list.tail = node.prev }
-            list.count -= 1
-        }
+        detachLocked(key, node)
     }
 }

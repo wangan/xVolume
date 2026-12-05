@@ -34,12 +34,35 @@ protocol ChunkFile: AnyObject, Sendable {
         tag: Data,
         at tagOffset: Int64
     ) throws
+    /// Optional zero-copy combined `[nonce(12) | ciphertext | tag(16)]` read
+    /// scoped to `body` so `AES.GCM.SealedBox(combined:)` + `AES.GCM.open`
+    /// execute without allocating/copying the 256 KiB ciphertext or taking
+    /// page faults. Returns `nil` when not supported (falling back to
+    /// `readCiphertextAndTag`); throws ONLY on I/O errors so callers keep
+    /// separate `disable` vs `notAuthentic` handling.
+    func withCombinedBoxData<R>(
+        base: Int64,
+        ciphertextLength: Int,
+        tagOffset: Int64,
+        nonce: AES.GCM.Nonce,
+        _ body: (Data) -> R
+    ) throws -> R?
     /// Give the space back. Called once, when the tier disables itself;
     /// reads after it fail, which the tier already treats as a miss.
     func discard()
 }
 
 extension ChunkFile {
+    func withCombinedBoxData<R>(
+        base: Int64,
+        ciphertextLength: Int,
+        tagOffset: Int64,
+        nonce: AES.GCM.Nonce,
+        _ body: (Data) -> R
+    ) throws -> R? {
+        nil
+    }
+
     func readCiphertextAndTag(
         base: Int64,
         ciphertextLength: Int,
@@ -65,7 +88,19 @@ extension ChunkFile {
 /// name and unlinked at once, so a detach, an exit or a crash all return its
 /// space, and nothing is ever left behind to sweep.
 final class UnlinkedFile: ChunkFile, @unchecked Sendable {
+    private struct PooledScratch: @unchecked Sendable {
+        let base: UnsafeMutableRawPointer
+        let capacity: Int
+    }
+
+    private struct PoolState: @unchecked Sendable {
+        var buffers: [PooledScratch] = []
+        var discarded = false
+    }
+
+    private static let maxPooledScratch = 8
     private let fd: Int32
+    private let scratchPool = OSAllocatedUnfairLock(initialState: PoolState())
 
     init(directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -79,7 +114,48 @@ final class UnlinkedFile: ChunkFile, @unchecked Sendable {
         fd = opened
     }
 
-    deinit { close(fd) }
+    deinit {
+        let toFree = scratchPool.withLock { state -> [PooledScratch] in
+            state.discarded = true
+            let bufs = state.buffers
+            state.buffers.removeAll()
+            return bufs
+        }
+        for buf in toFree {
+            buf.base.deallocate()
+        }
+        close(fd)
+    }
+
+    private func borrowScratch(minBytes: Int) -> PooledScratch {
+        if let reused = scratchPool.withLock({ state -> PooledScratch? in
+            for i in stride(from: state.buffers.count - 1, through: 0, by: -1) {
+                if state.buffers[i].capacity >= minBytes {
+                    return state.buffers.remove(at: i)
+                }
+            }
+            return nil
+        }) {
+            return reused
+        }
+        // Align to 16 KiB (Apple Silicon hardware VM page size) so F_NOCACHE DMA
+        // and pooled buffer reuse avoid large-block vm_allocate/page-fault churn.
+        let base = UnsafeMutableRawPointer.allocate(byteCount: minBytes, alignment: 16384)
+        return PooledScratch(base: base, capacity: minBytes)
+    }
+
+    private func returnScratch(_ buf: PooledScratch) {
+        let keep = scratchPool.withLock { state -> Bool in
+            guard !state.discarded, state.buffers.count < Self.maxPooledScratch else {
+                return false
+            }
+            state.buffers.append(buf)
+            return true
+        }
+        if !keep {
+            buf.base.deallocate()
+        }
+    }
 
     func read(at offset: Int64, count: Int) throws -> Data {
         guard count > 0 else { return Data() }
@@ -103,6 +179,44 @@ final class UnlinkedFile: ChunkFile, @unchecked Sendable {
     func write(_ data: Data, at offset: Int64) throws {
         let n = data.withUnsafeBytes { pwrite(fd, $0.baseAddress, data.count, off_t(offset)) }
         guard n == data.count else { throw n < 0 ? Self.posixError() : POSIXError(.EIO) }
+    }
+
+    func withCombinedBoxData<R>(
+        base: Int64,
+        ciphertextLength: Int,
+        tagOffset: Int64,
+        nonce: AES.GCM.Nonce,
+        _ body: (Data) -> R
+    ) throws -> R? {
+        guard ciphertextLength > 0 && tagOffset == base + Int64(ciphertextLength) else {
+            return nil
+        }
+        // Place the `pread` destination on an exact 4 KiB page boundary inside a
+        // reusable 16 KiB-aligned scratch buffer so `F_NOCACHE` DMA stays aligned
+        // with zero per-lookup vm_allocate/page-fault churn, and prepend the
+        // 12-byte GCM nonce immediately before that page so `AES.GCM.SealedBox(combined:)`
+        // consumes the buffer directly with ZERO 256 KiB ciphertext copy.
+        let ioCount = ciphertextLength + 16
+        let pageLead = 4096
+        let buf = borrowScratch(minBytes: pageLead + ioCount)
+        defer { returnScratch(buf) }
+        let ioPtr = buf.base.advanced(by: pageLead)
+        let n = pread(fd, ioPtr, ioCount, off_t(base))
+        guard n == ioCount else {
+            throw n < 0 ? Self.posixError() : POSIXError(.EIO)
+        }
+        let combinedStart = buf.base.advanced(by: pageLead - 12)
+        nonce.withUnsafeBytes { nonceBuf in
+            if let src = nonceBuf.baseAddress {
+                combinedStart.copyMemory(from: src, byteCount: 12)
+            }
+        }
+        let combined = Data(
+            bytesNoCopy: combinedStart,
+            count: 12 + ioCount,
+            deallocator: .none
+        )
+        return body(combined)
     }
 
     func readCiphertextAndTag(
@@ -152,7 +266,18 @@ final class UnlinkedFile: ChunkFile, @unchecked Sendable {
         try write(tag, at: tagOffset)
     }
 
-    func discard() { _ = ftruncate(fd, 0) }
+    func discard() {
+        _ = ftruncate(fd, 0)
+        let toFree = scratchPool.withLock { state -> [PooledScratch] in
+            state.discarded = true
+            let bufs = state.buffers
+            state.buffers.removeAll()
+            return bufs
+        }
+        for buf in toFree {
+            buf.base.deallocate()
+        }
+    }
 
     private static func posixError() -> POSIXError {
         POSIXError(POSIXError.Code(rawValue: errno) ?? .EIO)
@@ -267,7 +392,7 @@ public final class DiskChunkTier: @unchecked Sendable {
         slotCount = max(1, budgetBytes / stride)
         freeSlots = Array((0 ..< slotCount).reversed())
         slots.reserveCapacity(min(slotCount, 1024))
-        order = SegmentedLRU(protectedCapacity: slotCount * 4 / 5)
+        order = SegmentedLRU(protectedCapacity: slotCount * 4 / 5, initialCapacity: min(slotCount, 1024))
         self.spillQueue = spillQueue
         freeSpaceCheck = freeSpace
         self.growthCheckSlots = max(1, growthCheckSlots ?? ((256 << 20) / (chunkBytes + Self.tagRoom)))
@@ -315,7 +440,9 @@ public final class DiskChunkTier: @unchecked Sendable {
     func spill(offset: UInt64, data: Data) {
         lock.lock()
         guard statsStore.disabledReason == nil, !data.isEmpty, data.count <= chunkBytes,
-              slots[offset] == nil, tickets[offset] == nil, fences[offset] == nil,
+              slots[offset] == nil,
+              (tickets.isEmpty || tickets[offset] == nil),
+              (fences.isEmpty || fences[offset] == nil),
               tickets.count < Self.maxQueuedSpills else {
             lock.unlock()
             return
@@ -402,30 +529,50 @@ public final class DiskChunkTier: @unchecked Sendable {
                 return nil
             }
             statsStore.lookups += 1
-            guard let slot = slots[firstChunk], slot.length >= reach, fences[firstChunk] == nil else {
+            guard !slots.isEmpty,
+                  let slot = slots[firstChunk],
+                  slot.length >= reach,
+                  (fences.isEmpty || fences[firstChunk] == nil) else {
                 lock.unlock()
                 return nil
             }
             lock.unlock()
 
             let base = Int64(slot.index) * Int64(stride)
-            let ciphertext: Data
-            let tag: Data
+            let plain: Data?
             do {
-                (ciphertext, tag) = try file.readCiphertextAndTag(
+                if let decrypted = try file.withCombinedBoxData(
                     base: base,
                     ciphertextLength: slot.length,
-                    tagOffset: base + Int64(chunkBytes)
-                )
+                    tagOffset: base + Int64(chunkBytes),
+                    nonce: slot.nonce,
+                    { combined -> Data? in
+                        guard let box = try? AES.GCM.SealedBox(combined: combined) else { return nil }
+                        return try? Self.withAAD(offset: firstChunk, length: slot.length) { aad in
+                            try AES.GCM.open(box, using: key, authenticating: aad)
+                        }
+                    }
+                ) {
+                    plain = decrypted
+                } else {
+                    let (ciphertext, tag) = try file.readCiphertextAndTag(
+                        base: base,
+                        ciphertextLength: slot.length,
+                        tagOffset: base + Int64(chunkBytes)
+                    )
+                    if let box = try? AES.GCM.SealedBox(nonce: slot.nonce, ciphertext: ciphertext, tag: tag) {
+                        plain = try? Self.withAAD(offset: firstChunk, length: slot.length) { aad in
+                            try AES.GCM.open(box, using: key, authenticating: aad)
+                        }
+                    } else {
+                        plain = nil
+                    }
+                }
             } catch {
                 disable("read failed: \(error)")
                 return nil
             }
-            guard let box = try? AES.GCM.SealedBox(nonce: slot.nonce, ciphertext: ciphertext, tag: tag),
-                  let plain = try? Self.withAAD(offset: firstChunk, length: slot.length, { aad in
-                      try AES.GCM.open(box, using: key, authenticating: aad)
-                  })
-            else {
+            guard let plain else {
                 notAuthentic(firstChunk, slot)
                 return nil
             }
@@ -442,7 +589,8 @@ public final class DiskChunkTier: @unchecked Sendable {
 
             lock.lock()
             defer { lock.unlock() }
-            guard slots[firstChunk]?.version == slot.version, fences[firstChunk] == nil else {
+            guard slots[firstChunk]?.version == slot.version,
+                  (fences.isEmpty || fences[firstChunk] == nil) else {
                 return nil
             }
             statsStore.hits += 1
@@ -459,12 +607,18 @@ public final class DiskChunkTier: @unchecked Sendable {
             return nil
         }
         statsStore.lookups += 1
+        guard !slots.isEmpty else {
+            lock.unlock()
+            return nil
+        }
         var co = firstChunk
         while co < end {
             // A slot holds its chunk from the chunk's first byte, so it
             // answers if it reaches as far as the request does in this chunk.
             let reach = Int(min(chunk, end - co))
-            guard let slot = slots[co], slot.length >= reach, fences[co] == nil else {
+            guard let slot = slots[co],
+                  slot.length >= reach,
+                  (fences.isEmpty || fences[co] == nil) else {
                 lock.unlock()
                 return nil
             }
@@ -476,23 +630,40 @@ public final class DiskChunkTier: @unchecked Sendable {
         var out = Data(capacity: length)
         for (co, slot) in wanted {
             let base = Int64(slot.index) * Int64(stride)
-            let ciphertext: Data
-            let tag: Data
+            let plain: Data?
             do {
-                (ciphertext, tag) = try file.readCiphertextAndTag(
+                if let decrypted = try file.withCombinedBoxData(
                     base: base,
                     ciphertextLength: slot.length,
-                    tagOffset: base + Int64(chunkBytes)
-                )
+                    tagOffset: base + Int64(chunkBytes),
+                    nonce: slot.nonce,
+                    { combined -> Data? in
+                        guard let box = try? AES.GCM.SealedBox(combined: combined) else { return nil }
+                        return try? Self.withAAD(offset: co, length: slot.length) { aad in
+                            try AES.GCM.open(box, using: key, authenticating: aad)
+                        }
+                    }
+                ) {
+                    plain = decrypted
+                } else {
+                    let (ciphertext, tag) = try file.readCiphertextAndTag(
+                        base: base,
+                        ciphertextLength: slot.length,
+                        tagOffset: base + Int64(chunkBytes)
+                    )
+                    if let box = try? AES.GCM.SealedBox(nonce: slot.nonce, ciphertext: ciphertext, tag: tag) {
+                        plain = try? Self.withAAD(offset: co, length: slot.length) { aad in
+                            try AES.GCM.open(box, using: key, authenticating: aad)
+                        }
+                    } else {
+                        plain = nil
+                    }
+                }
             } catch {
                 disable("read failed: \(error)")
                 return nil
             }
-            guard let box = try? AES.GCM.SealedBox(nonce: slot.nonce, ciphertext: ciphertext, tag: tag),
-                  let plain = try? Self.withAAD(offset: co, length: slot.length, { aad in
-                      try AES.GCM.open(box, using: key, authenticating: aad)
-                  })
-            else {
+            guard let plain else {
                 notAuthentic(co, slot)
                 return nil
             }
@@ -505,8 +676,9 @@ public final class DiskChunkTier: @unchecked Sendable {
         defer { lock.unlock() }
         // Read without the lock, so check again: a chunk invalidated, reused
         // or fenced by a write meanwhile must not be returned.
+        let hasFences = !fences.isEmpty
         guard wanted.allSatisfy({ slots[$0.offset]?.version == $0.slot.version
-                                  && fences[$0.offset] == nil }) else { return nil }
+                                  && (!hasFences || fences[$0.offset] == nil) }) else { return nil }
         statsStore.hits += 1
         statsStore.savedBytes += UInt64(length)
         for (co, _) in wanted { order.hit(co) }
@@ -572,8 +744,10 @@ public final class DiskChunkTier: @unchecked Sendable {
 
     /// Forget `co` and cancel its queued spill. Must hold `lock`.
     private func dropLocked(_ co: UInt64) {
-        tickets[co] = nil
-        if let slot = slots.removeValue(forKey: co) {
+        if !tickets.isEmpty {
+            tickets[co] = nil
+        }
+        if !slots.isEmpty, let slot = slots.removeValue(forKey: co) {
             order.remove(co)
             freeSlots.append(slot.index)
         }
@@ -642,18 +816,17 @@ public final class DiskChunkTier: @unchecked Sendable {
             withUnsafeBytes(of: &sealBE) { src in
                 raw.baseAddress!.advanced(by: 4).copyMemory(from: src.baseAddress!, byteCount: 8)
             }
-            let bytes = Data(bytesNoCopy: raw.baseAddress!, count: 12, deallocator: .none)
-            // 12 bytes is always a valid GCM nonce; CryptoKit copies the bytes synchronously.
-            return try! AES.GCM.Nonce(data: bytes)
+            // 12 bytes is always a valid GCM nonce; pass UnsafeRawBufferPointer
+            // directly (DataProtocol) without allocating an NSData/Data wrapper.
+            return try! AES.GCM.Nonce(data: UnsafeRawBufferPointer(raw))
         }
     }
 
-    private static func withAAD<R>(offset: UInt64, length: Int, _ body: (Data) throws -> R) rethrows -> R {
+    private static func withAAD<R>(offset: UInt64, length: Int, _ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
         try withUnsafeTemporaryAllocation(byteCount: 16, alignment: 8) { raw in
             raw.storeBytes(of: offset.bigEndian, toByteOffset: 0, as: UInt64.self)
             raw.storeBytes(of: UInt64(length).bigEndian, toByteOffset: 8, as: UInt64.self)
-            let aadData = Data(bytesNoCopy: raw.baseAddress!, count: 16, deallocator: .none)
-            return try body(aadData)
+            return try body(UnsafeRawBufferPointer(raw))
         }
     }
 }

@@ -601,18 +601,17 @@ final class XVolumeFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOp
             return
         }
         // Return to FSKit at once and route the read through `store.readAsyncData`
-        // (which reads into an owned `Data` buffer and coordinates overlapping
-        // read/write ranges via `AsyncRangeOrderedCoordinator`). The FSKit
-        // `FSMutableFileDataBuffer` is ONLY touched synchronously inside `once`
-        // right before invoking `reply`, eliminating any use-after-free on unmount.
+        // (which already enforces exact-once completion via ReplyOnceGuard and
+        // coordinates overlapping read/write ranges via AsyncRangeOrderedCoordinator).
+        // The FSKit `FSMutableFileDataBuffer` is ONLY touched synchronously right
+        // before invoking `reply`, eliminating any use-after-free on unmount.
         let work = AsyncRead(store: store, buffer: buffer, reply: reply)
-        let queued = DispatchTime.now().uptimeNanoseconds &- handedOver
-        let replyBox = UnsafeReplyBox(value: work.reply)
-        let once = ReplyOnceGuard<Data> { result in
+        let targetLength = min(length, work.buffer.length)
+        work.store.readAsyncData(at: UInt64(offset), length: targetLength) { result in
             work.store.noteServedRead(
                 offset: UInt64(offset),
                 length: length,
-                queuedNanos: queued,
+                queuedNanos: 0,
                 totalNanos: DispatchTime.now().uptimeNanoseconds &- handedOver
             )
             switch result {
@@ -628,14 +627,10 @@ final class XVolumeFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOp
                     }
                     return n
                 }
-                replyBox.value(copied, nil)
+                work.reply(copied, nil)
             case .failure:
-                replyBox.value(0, fs_errorForPOSIXError(EIO))
+                work.reply(0, fs_errorForPOSIXError(EIO))
             }
-        }
-        let targetLength = min(length, work.buffer.length)
-        work.store.readAsyncData(at: UInt64(offset), length: targetLength) { result in
-            once.complete(result)
         }
     }
 
@@ -680,20 +675,18 @@ final class XVolumeFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOp
             return
         }
         let replyBox = UnsafeReplyBox(value: reply)
-        let once = ReplyOnceGuard<Int> { result in
-            switch result {
-            case .success(let n):
-                replyBox.value(n, nil)
-            case .failure:
-                replyBox.value(0, fs_errorForPOSIXError(EIO))
-            }
-        }
         // Retain `contents` across the async range-ordered write pipeline and
         // invoke `reply` only after the backing store / target acknowledges it.
+        // `store.writeAsync` already enforces exact-once callback delivery.
         let retainedContents = contents
         store.writeAsync(retainedContents, at: UInt64(offset)) { result in
-            _ = withExtendedLifetime(retainedContents) {
-                once.complete(result)
+            withExtendedLifetime(retainedContents) {
+                switch result {
+                case .success(let n):
+                    replyBox.value(n, nil)
+                case .failure:
+                    replyBox.value(0, fs_errorForPOSIXError(EIO))
+                }
             }
         }
     }

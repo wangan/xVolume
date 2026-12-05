@@ -349,4 +349,247 @@ struct FSKitPerfRegressionTests {
         try await controller.logout()
         await fleet.shutdown()
     }
+
+    // MARK: - Round 2 regression tests
+
+    @Test("R2: Lock-free InFlightGauge concurrent enter/leave/peak and SegmentedLRU in-place hit/demotion")
+    func r2InFlightGaugeAndSegmentedLRU() throws {
+        // 1. InFlightGauge concurrent contention test
+        let gauge = InFlightGauge()
+        let workers = 8
+        let iters = 2000
+        let group = DispatchGroup()
+        let q = DispatchQueue(label: "test.r2.gauge", attributes: .concurrent)
+        for _ in 0 ..< workers {
+            group.enter()
+            q.async {
+                for _ in 0 ..< iters {
+                    let prev = gauge.enterReturningPrevious()
+                    #expect(prev >= 0)
+                    gauge.leave()
+                }
+                group.leave()
+            }
+        }
+        #expect(group.wait(timeout: .now() + 10) == .success)
+        #expect(gauge.current == 0)
+        #expect(gauge.peak >= 1 && gauge.peak <= workers)
+
+        // 2. SegmentedLRU edge cases: protectedCapacity == 0, 1, and in-place hit churn
+        var lru0 = SegmentedLRU<Int>(protectedCapacity: 0, initialCapacity: 8)
+        for k in 1 ... 4 { lru0.insert(k) }
+        lru0.hit(1) // stays on probation at MRU (no protected segment)
+        #expect(lru0.segment(of: 1) == .probation)
+        #expect(lru0.evict() == 2)
+        #expect(lru0.evict() == 3)
+        #expect(lru0.evict() == 4)
+        #expect(lru0.evict() == 1)
+        #expect(lru0.evict() == nil)
+
+        var lru1 = SegmentedLRU<Int>(protectedCapacity: 1, initialCapacity: 16)
+        for k in 1 ... 5 { lru1.insert(k) }
+        lru1.hit(1) // promoted to protected (sole protected entry)
+        lru1.hit(1) // already protected MRU fast path
+        #expect(lru1.segment(of: 1) == .protected)
+        lru1.hit(2) // promotes 2, demotes 1 to probation MRU
+        #expect(lru1.segment(of: 2) == .protected)
+        #expect(lru1.segment(of: 1) == .probation)
+        #expect(lru1.evict() == 3)
+        #expect(lru1.evict() == 4)
+        #expect(lru1.evict() == 5)
+        #expect(lru1.evict() == 1)
+        #expect(lru1.evict() == 2)
+    }
+
+    @Test("R2: AsyncRangeOrderedCoordinator >16 active slab-to-index transition, withSyncSlot, and waitForAllWrites timeout")
+    func r2CoordinatorHighQDAndWithSyncSlot() throws {
+        let telemetry = IOTelemetryRecorder()
+        let coord = AsyncRangeOrderedCoordinator(
+            maxInFlightRequests: 40,
+            maxInFlightReadRequests: 40,
+            maxInFlightBytes: 16 << 20,
+            maxBufferedBytes: 16 << 20,
+            telemetry: telemetry
+        )
+
+        // Admit 32 non-overlapping writes concurrently (> 16 lazy activeIndexBySeq threshold)
+        let finishes = OSAllocatedUnfairLock<[(@Sendable () -> Void)]>(initialState: [])
+        var seqs: [UInt64] = []
+        for i in 0 ..< 32 {
+            let seq = coord.submit(
+                range: LBARange(startLBA: UInt64(i * 4), blockCount: 4),
+                isWriteLike: true,
+                isFlush: false,
+                inFlightBytes: 16384,
+                bufferedBytes: 16384,
+                frontendReceivedNanos: DispatchTime.now().uptimeNanoseconds,
+                onCancel: { _ in }
+            ) { _, _, _, finish in
+                finishes.withLock { $0.append(finish) }
+            }
+            seqs.append(try #require(seq))
+        }
+        #expect(coord.currentInFlightRequests == 32)
+        #expect(coord.currentBufferedBytes == 32 * 16384)
+
+        // Release active buffered bytes on middle/tail entries while activeIndexBySeq is active
+        coord.releaseActiveBufferedBytes(entrySequence: seqs[0], bytes: 8192)
+        coord.releaseActiveBufferedBytes(entrySequence: seqs[17], bytes: 16384)
+        coord.releaseActiveBufferedBytes(entrySequence: seqs[31], bytes: 4096)
+        #expect(coord.currentBufferedBytes == 32 * 16384 - 8192 - 16384 - 4096)
+
+        // waitForAllWrites times out cleanly when writes remain active
+        let t0 = ContinuousClock.now
+        coord.waitForAllWrites(timeout: 0.03)
+        let waitElapsed = t0.duration(to: ContinuousClock.now)
+        #expect(waitElapsed >= .milliseconds(20) && waitElapsed < .seconds(2))
+
+        // Complete in reverse/interleaved order to exercise swap-remove index fixup
+        let allFinishes = finishes.withLock { $0 }
+        #expect(allFinishes.count == 32)
+        for idx in stride(from: 31, through: 0, by: -2) {
+            allFinishes[idx]()
+        }
+        #expect(coord.currentInFlightRequests == 16)
+        for idx in stride(from: 0, to: 32, by: 2) {
+            allFinishes[idx]()
+        }
+        #expect(coord.currentInFlightRequests == 0)
+        #expect(coord.currentBufferedBytes == 0)
+
+        // withSyncSlot scoped admission releases cleanly on both normal return and throw
+        let val = try coord.withSyncSlot(
+            range: LBARange(startLBA: 0, blockCount: 1),
+            isWriteLike: false,
+            isFlush: false,
+            inFlightBytes: 4096
+        ) {
+            #expect(coord.currentInFlightRequests == 1)
+            return 42
+        }
+        #expect(val == 42)
+        #expect(coord.currentInFlightRequests == 0)
+
+        #expect(throws: POSIXError.self) {
+            _ = try coord.withSyncSlot(
+                range: LBARange(startLBA: 0, blockCount: 1),
+                isWriteLike: true,
+                isFlush: false,
+                inFlightBytes: 4096
+            ) { () -> Int in
+                #expect(coord.currentInFlightRequests == 1)
+                throw POSIXError(.EINVAL)
+            }
+        }
+        #expect(coord.currentInFlightRequests == 0)
+    }
+
+    @Test("R2: DaemonStore in-place RMW (sync & async), BackingStore concurrent I/O, and UnlinkedFile concurrent scratch pool")
+    func r2InPlaceRMWBackingStoreAndDiskTierPool() throws {
+        // 1. DaemonStore sync + async partial-block RMW byte-for-byte integrity
+        let cap = 256 * 1024
+        let daemon = FakeDaemon(byteCount: cap)
+        let store = DaemonStore(
+            daemon: daemon,
+            session: "s-r2-rmw",
+            blockSize: 4096,
+            byteCount: UInt64(cap)
+        )
+        var oracle = Self.pattern(16384, seed: 0x33)
+        _ = try store.write(oracle, at: 0)
+
+        // Sync partial-block RMW across two 4 KiB blocks (offset 3000, len 2500)
+        let patchSync = Self.pattern(2500, seed: 0x77)
+        _ = try store.write(patchSync, at: 3000)
+        oracle.replaceSubrange(3000 ..< 5500, with: patchSync)
+
+        // Async partial-block RMW across blocks 2..3 (offset 8000, len 1500)
+        let patchAsync = Self.pattern(1500, seed: 0xBB)
+        let sem = DispatchSemaphore(value: 0)
+        let asyncErr = OSAllocatedUnfairLock<(any Error)?>(initialState: nil)
+        store.writeAsync(patchAsync, at: 8000) { res in
+            if case .failure(let e) = res { asyncErr.withLock { $0 = e } }
+            sem.signal()
+        }
+        #expect(sem.wait(timeout: .now() + 5) == .success)
+        #expect(asyncErr.withLock { $0 } == nil)
+        oracle.replaceSubrange(8000 ..< 9500, with: patchAsync)
+
+        // Uncached verification via fresh store sharing same FakeDaemon
+        let verifyStore = DaemonStore(
+            daemon: daemon,
+            session: "s-r2-rmw-verify",
+            blockSize: 4096,
+            byteCount: UInt64(cap),
+            ramCacheBytes: 0
+        )
+        var actual = [UInt8](repeating: 0, count: 16384)
+        let n = try actual.withUnsafeMutableBytes { raw in
+            try verifyStore.read(into: raw, at: 0, length: 16384)
+        }
+        #expect(n == 16384)
+        #expect(Data(actual) == oracle)
+
+        // 2. Concurrent UnlinkedFile scratch pool lookups across 8 threads
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xvol-r2-pool-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let chunk = 256 << 10
+        let strideBytes = chunk + DiskChunkTier.tagRoom
+        let spillQueue = DispatchQueue(label: "test.r2.pool.spill")
+        let file = try UnlinkedFile(directory: dir)
+        let tier = DiskChunkTier(file: file, budgetBytes: 16 * strideBytes, chunkBytes: chunk, spillQueue: spillQueue)
+        let chunks = (0 ..< 8).map { Self.pattern(chunk, seed: UInt8(0x50 + $0)) }
+        for i in 0 ..< chunks.count {
+            tier.spill(offset: UInt64(i * chunk), data: chunks[i])
+        }
+        spillQueue.sync {}
+
+        let readGroup = DispatchGroup()
+        let mismatchCount = OSAllocatedUnfairLock(initialState: 0)
+        let readQ = DispatchQueue(label: "test.r2.pool.read", attributes: .concurrent)
+        for worker in 0 ..< 8 {
+            readGroup.enter()
+            readQ.async {
+                for iter in 0 ..< 16 {
+                    let idx = (worker + iter) % chunks.count
+                    let got = tier.lookup(offset: UInt64(idx * chunk), length: chunk)
+                    if got != chunks[idx] {
+                        mismatchCount.withLock { $0 += 1 }
+                    }
+                }
+                readGroup.leave()
+            }
+        }
+        #expect(readGroup.wait(timeout: .now() + 10) == .success)
+        #expect(mismatchCount.withLock { $0 } == 0)
+        #expect(tier.stats.hits == 128)
+        tier.release()
+
+        // 3. BackingStore concurrent non-overlapping writeAsync + read integrity
+        let localPath = dir.appendingPathComponent("backing.img").path
+        let backing = try BackingStore(path: localPath, size: 256 * 1024)
+        let bGroup = DispatchGroup()
+        let bErrs = OSAllocatedUnfairLock(initialState: 0)
+        let blocks = (0 ..< 16).map { Self.pattern(4096, seed: UInt8(0xA0 + $0)) }
+        for i in 0 ..< 16 {
+            bGroup.enter()
+            backing.writeAsync(blocks[i], at: UInt64(i * 4096)) { res in
+                if case .failure = res { bErrs.withLock { $0 += 1 } }
+                bGroup.leave()
+            }
+        }
+        #expect(bGroup.wait(timeout: .now() + 10) == .success)
+        #expect(bErrs.withLock { $0 } == 0)
+        for i in 0 ..< 16 {
+            var buf = [UInt8](repeating: 0, count: 4096)
+            let got = try buf.withUnsafeMutableBytes { raw in
+                try backing.read(into: raw, at: UInt64(i * 4096), length: 4096)
+            }
+            #expect(got == 4096)
+            #expect(Data(buf) == blocks[i])
+        }
+        backing.shutdownAsync(reason: POSIXError(.ECANCELED))
+    }
 }
