@@ -44,7 +44,7 @@ settings:
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.9.0"
-    CURRENT_PROJECT_VERSION: "57"
+    CURRENT_PROJECT_VERSION: "58"
     # When building the DriverKit stack with an Apple-approved DriverKit profile
     # (or in a test VM), pass XVOLD_CODE_SIGN_ENTITLEMENTS=xvold/xvold.entitlements
     # so the actual IOServiceOpen caller (`xvold`) carries narrow

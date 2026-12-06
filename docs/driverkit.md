@@ -60,7 +60,7 @@ python3 scripts/build-driverkit-standalone.py \
   --out build/driverkit-standalone \
   --team-id <TEAM_ID> \
   --developer-dir /Applications/Xcode.app/Contents/Developer \
-  --build-number 57 \
+  --build-number 58 \
   --allow-27-2-databuffer
 ```
 

@@ -4,12 +4,13 @@ Four layers, from pure logic up to a mounted disk under fault injection.
 
 ## Layer 1 — unit (`XVolumeCoreTests`, `iSCSIKitTests`, `NVMeKitTests`, and `scripts/tests`, runs anywhere)
 
-- `XVolumeCoreTests` (335 tests): CRC32C against RFC 7143 test vectors,
+- `XVolumeCoreTests` (348 tests): CRC32C against RFC 7143 test vectors,
   `BlockStorageEngine`, adaptive read-ahead and `ReadAroundController`,
   `PrefetchChunkCache`, `IOScheduler`, `BlockAligner`, `TargetManifestGuard`,
   `PartitionTableProbe`, `InterfaceBinding`, `AutoAttachRun`, `SetupAudit`,
-  `ImageAttachPlan`, `MountResourceURL`, `MountpointTag`, and `Deadline`.
-- `iSCSIKitTests` (178 tests): PDU golden byte vectors + encode/decode
+  `ImageAttachPlan`, `MountResourceURL`, `MountpointTag`, `Deadline`, and
+  `CoreEnginePerfRegressionTests`.
+- `iSCSIKitTests` (183 tests): PDU golden byte vectors + encode/decode
   round-trips for every PDU type; framing (byte-at-a-time feed, multi-PDU
   chunks, header/data digest corruption detection, oversized-segment rejection,
   AHS passthrough, padding); negotiation matrix (`ImmediateData`×`InitialR2T`,
@@ -18,18 +19,18 @@ Four layers, from pure logic up to a mounted disk under fault injection.
   login state machine (None + CHAP, redirect, reject status, StatSN regression,
   C-bit continuation, TSIH rules); serial (RFC 1982) arithmetic incl. wraparound;
   and performance microbenchmarks (`ISCSIPerfRegressionTests`).
-- `NVMeKitTests` (69 tests): NVMe/TCP framing, PDU golden bytes, SQE/SGL/CQE
+- `NVMeKitTests` (74 tests): NVMe/TCP framing, PDU golden bytes, SQE/SGL/CQE
   layouts, Identify/Discovery parsers, deterministic Host NQN derivation, and
   pipelined performance microbenchmarks (`NVMePerfRegressionTests`).
-- `scripts/tests/test_*.py` (16 tests): C++ DriverKit ASan+UBSan completion,
+- `scripts/tests/test_*.py` (17 tests): C++ DriverKit ASan+UBSan completion,
   slot-lifecycle, and entitlement tests (`test_dext_completion.py`), standalone
   DriverKit packaging and script hygiene tests (`test_driverkit_standalone.py`),
   and bilingual UI localization/icon parity checks (`test_ui_assets.py`).
 
-Run: `swift test --no-parallel` (1,090 Swift Testing tests across all 4 targets)
-and `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` (16 tests).
+Run: `swift test --no-parallel` (1,122 Swift Testing tests across all 4 targets)
+and `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` (17 tests).
 
-## Layer 2 — protocol & daemon integration vs scriptable MockTarget (`IntegrationTests`, 508 tests)
+## Layer 2 — protocol & daemon integration vs scriptable MockTarget (`IntegrationTests`, 517 tests)
 
 The `MockTarget` speaks real iSCSI over `MemoryPipe` (in-memory) or a real TCP
 socket (`MockTargetServer`), with 20+ switchable faults.

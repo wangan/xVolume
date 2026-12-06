@@ -35,9 +35,9 @@
 - **双存储后端（零 KEXT）**：
   - **DriverKit 虚拟 SCSI HBA（`xVolumeDext`）**：通过零拷贝共享内存任务环与事件驱动完成通知，将远程 iSCSI LUN 与 NVMe/TCP 命名空间直接呈现为原生本地 SCSI 磁盘（`/dev/diskN`），完整支持 APFS 屏障写缓存（`SYNCHRONIZE CACHE` + `FUA`）、macOS 27.0–27.2 4 KiB 兼容模式（27.3+ 自动升级至 64 KiB Software I/O）及卸载前安全退出机制。虚拟 HBA 提供单个活跃 Target 0 槽位，Auto 模式下同时挂载的其余卷将自动回退至 FSKit。
   - **FSKit 文件系统扩展（`xVolumeFSExtension`）**：运行在沙盒中的用户态文件系统扩展，经由 `hdiutil`（或在 macOS 27 上可选 DiskImages2）挂载，无需 Apple DriverKit 特殊权限审批，支持可选的会话级 AES-GCM 加密本地磁盘读缓存（`DiskChunkTier`），并作为自动回退后端。
-- **高吞吐低延迟 I/O 引擎**：4 路展开硬件加速 CRC32C（`arm64` / SSE4.2，Release 微基准达 >34 GiB/s）、面向工作负载的自适应预读与分块缓存、零拷贝 PDU 拆帧、流水线 TCP 发送，以及可配置的直写（`FUA`）与屏障写回（Write-Back）持久化模式。
+- **高吞吐低延迟 I/O 引擎**：硬件加速 ARM64 NEON PMULL+EOR3 / SSE4.2 CRC32C（支持单遍融合 copy+CRC32C）、面向工作负载的自适应预读与三层顺序感知缓存、零拷贝 PDU 拆帧、流水线 `DirectAsyncSendTransport` TCP 发送，以及可配置的直写（`FUA`）与屏障写回（Write-Back）持久化模式。
 - **原生 macOS 应用（支持英文与简体中文）**：菜单栏与窗口双形态 SwiftUI 应用（`xVolume.app`），提供目标发现、系统钥匙串（Keychain）CHAP 密钥托管、网卡绑定（Interface Pinning）、登录自动挂载、自定义 Dock 图标插件、引导式安装/自修复以及无损 `targets.json` 导入。
-- **完备的测试与容错工具链**：内置可编程多协议模拟器（`xvol-sim`，支持模拟断电 `crash`、重定向与丢包）、ASan 协议模糊测试器（`xvol-fuzz`），以及 **1,106** 项自动化测试（**1,090** 项 Swift Testing + **16** 项 Python / C++ ASan+UBSan 测试）。
+- **完备的测试与容错工具链**：内置可编程多协议模拟器（`xvol-sim`，支持模拟断电 `crash`、重定向与丢包）、ASan 协议模糊测试器（`xvol-fuzz`），以及 **1,139** 项自动化测试（**1,122** 项 Swift Testing + **17** 项 Python / C++ ASan+UBSan 测试）。
 
 ---
 
@@ -87,21 +87,21 @@ flowchart TD
 
 ## 实测性能表现
 
-测试环境：**macOS 27.2.1（Apple Silicon）**，**2.5 GbE 局域网**（链路理论上限约 290 MiB/s），连接**同一台 NAS**，对比 `xVolume` DriverKit（`0.9.0 / build 57`，4 KiB 兼容模式 + APFS 卷）与 macOS 原生 SMB 挂载：
+测试环境：**macOS 27.2.1（Apple Silicon）**，**2.5 GbE 局域网**（链路理论上限约 290 MiB/s），连接**同一台 NAS**，对比 `xVolume` DriverKit（`0.9.0 / build 58`，4 KiB 兼容模式 + APFS 卷）与 macOS 原生 SMB 挂载：
 
 | 测试场景 | xVolume（DriverKit APFS） | macOS SMB（同台 NAS） | 性能提升 |
 |---|---:|---:|---:|
-| **顺序写入**（256 MiB，`F_NOCACHE`） | **223.7 MiB/s**（`fsync` 57.7 ms） | 142.1 MiB/s（`fsync` 591 ms） | **1.5×** |
-| **顺序读取**（256 MiB，`F_NOCACHE`，单流 / 4 流） | **196.1 / 217.3 MiB/s** | — | 接近 2.5 GbE 跑满 |
-| **4 KiB 随机读**（QD=16） | **9,913 IOPS**（p50 1.42 ms，p99 2.94 ms） | — | — |
-| **4 KiB 随机写**（QD=16） | **5,622 IOPS**（p50 2.76 ms，`fsync` 1.20 ms） | 170 IOPS | **约 33×** |
-| **小文件创建与写入**（200 × 32 KiB） | **约 6,500–7,300 files/s** | 3.4 files/s | **约 2,000×** |
-| **元数据 `stat`**（200 文件） | **约 255,000 files/s** | 约 1,100 files/s | **约 230×** |
-| **SQLite 事务**（DELETE / WAL） | **1,921 tx/s**（DELETE）/ **145k tx/s**（WAL） | 1.9 tx/s（不支持 WAL） | **约 1,000×** |
+| **顺序写入**（256 MiB，`F_NOCACHE`） | **226.3 MiB/s**（`fsync` 51.2 ms） | 142.1 MiB/s（`fsync` 591 ms） | **1.6×** |
+| **顺序读取**（256 MiB，`F_NOCACHE`，单流 / 4 流） | **213.8 / 220.4 MiB/s**（命中 `99.93%`，均延 `0.095 ms`） | — | 接近 2.5 GbE 跑满 |
+| **4 KiB 随机读**（QD=16） | **11,284 IOPS**（p50 1.32 ms，p99 3.06 ms） | — | — |
+| **4 KiB 随机写**（QD=16） | **5,659 IOPS**（p50 2.66 ms，`fsync` 1.19 ms） | 170 IOPS | **约 33×** |
+| **小文件创建与写入**（200 × 32 KiB） | **8,198 files/s** | 3.4 files/s | **约 2,400×** |
+| **元数据 `stat`**（200 文件） | **255k–883k files/s** | 约 1,100 files/s | **>230×** |
+| **SQLite 事务**（DELETE / WAL） | **1,604–1,921 tx/s**（DELETE）/ **24k–145k tx/s**（WAL） | 1.9 tx/s（不支持 WAL） | **约 1,000×** |
 
 > 为什么小文件、元数据与 SQLite 性能差距如此悬殊？因为块级存储由本地 APFS 直接管理目录树、元数据与 WAL 日志，无需像 SMB 那样每次 POSIX 系统调用都产生网络往返。
 >
-> **Release 微基准上限**：硬件 CRC32C **34.2 GiB/s**、iSCSI QD=16 4 KiB **171k IOPS**、NVMe/TCP QD=32 4 KiB **183k–198k IOPS**、`xVolumeDext` C++ 任务环 **9.3M tasks/s**。FSKit 历史基线与瓶颈分析详见 [docs/performance.md](docs/performance.md)。
+> **Release 微基准上限**：硬件 CRC32C **37.5–83.7 GiB/s**（融合 copy+CRC32C **26.5–57.4 GiB/s**）、`BlockStorageEngine` 4 KiB 缓存读 **2.16M IOPS**、NVMe/TCP QD=32 4 KiB **515k–709k IOPS**、`xVolumeDext` C++ 无锁 SPSC 任务环 **7.6M–10.4M tasks/s**。FSKit 历史基线与瓶颈分析详见 [docs/performance.md](docs/performance.md)。
 
 ---
 
@@ -159,11 +159,11 @@ JSON 配置文件绝不保存明文密钥，所有 CHAP 密钥均托管在 macOS
 swift build
 swift build -Xswiftc -DXVOLUME_DRIVERKIT
 
-# 运行全量 Swift Testing 测试套件（共 1,090 项测试，覆盖 4 个测试目标：
+# 运行全量 Swift Testing 测试套件（共 1,122 项测试，覆盖 4 个测试目标：
 # XVolumeCoreTests、iSCSIKitTests、NVMeKitTests、IntegrationTests）
 swift test --no-parallel
 
-# 运行 Python 与 C++ ASan+UBSan dext 验证测试（16 项）
+# 运行 Python 与 C++ ASan+UBSan dext 验证测试（17 项）
 python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 
 # 构建未签名 App 包并校验包结构与权限声明

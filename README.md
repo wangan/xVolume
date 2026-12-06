@@ -35,9 +35,9 @@
 - **Dual Storage Backends (No KEXT)**:
   - **DriverKit Virtual SCSI HBA (`xVolumeDext`)**: Exposes remote iSCSI LUNs and NVMe/TCP namespaces as native local SCSI disks (`/dev/diskN`) over a shared-memory task ring with event-driven completions, APFS barrier-managed write caching (`SYNCHRONIZE CACHE` + `FUA`), automatic 4 KiB bounce-safe mode on macOS 27.0–27.2 (and 64 KiB Software I/O on macOS 27.3+), and safe pre-detach unmounting. Serves a single active Target 0 slot; additional concurrent volumes automatically fall back to FSKit in Auto mode.
   - **FSKit Filesystem Extension (`xVolumeFSExtension`)**: Sandboxed userspace filesystem extension mounted via `hdiutil` (or opt-in DiskImages2 on macOS 27), requiring no Apple DriverKit approval, supporting an optional session-scoped AES-GCM encrypted local disk read cache (`DiskChunkTier`), and serving as the automatic fallback.
-- **High-Throughput, Low-Latency Data Path**: 4-way hardware-accelerated CRC32C (`arm64` / SSE4.2, >34 GiB/s in release microbenchmarks), workload-aware adaptive read-ahead and chunk caching, zero-copy PDU deframing, pipelined TCP framing, and configurable write-through (`FUA`) vs barrier-managed write-back durability.
+- **High-Throughput, Low-Latency Data Path**: Hardware-accelerated ARM64 NEON PMULL+EOR3 / SSE4.2 CRC32C (with fused single-pass copy+CRC32C), workload-aware adaptive read-ahead and 3-tier sequential-aware caching, zero-copy PDU deframing, pipelined `DirectAsyncSendTransport` TCP framing, and configurable write-through (`FUA`) vs barrier-managed write-back durability.
 - **Native macOS App (English & 简体中文)**: Menu-bar & windowed SwiftUI app (`xVolume.app`) with target discovery, Keychain-backed CHAP secrets, network interface pinning, login auto-attach, custom Dock icon plug-in, guided setup & self-healing repair, and non-destructive `targets.json` import.
-- **Built-In Testing & Resilience Tooling**: Scriptable multi-protocol target simulator (`xvol-sim`) with fault injection (`crash`, redirects, drops), ASan PDU fuzzer (`xvol-fuzz`), and **1,106** automated tests (**1,090** Swift Testing + **16** Python & C++ ASan+UBSan verification tests).
+- **Built-In Testing & Resilience Tooling**: Scriptable multi-protocol target simulator (`xvol-sim`) with fault injection (`crash`, redirects, drops), ASan PDU fuzzer (`xvol-fuzz`), and **1,139** automated tests (**1,122** Swift Testing + **17** Python & C++ ASan+UBSan verification tests).
 
 ---
 
@@ -87,21 +87,21 @@ flowchart TD
 
 ## Performance Highlights
 
-Measured on **macOS 27.2.1 (Apple Silicon)** over a **2.5 GbE LAN** (~290 MiB/s link ceiling) against the **same NAS**, comparing an APFS volume on `xVolume` DriverKit (`0.9.0 / build 57`, 4 KiB bounce-safe mode) vs macOS built-in SMB:
+Measured on **macOS 27.2.1 (Apple Silicon)** over a **2.5 GbE LAN** (~290 MiB/s link ceiling) against the **same NAS**, comparing an APFS volume on `xVolume` DriverKit (`0.9.0 / build 58`, 4 KiB bounce-safe mode) vs macOS built-in SMB:
 
 | Workload | xVolume (DriverKit APFS) | macOS SMB (Same NAS) | Speedup |
 |---|---:|---:|---:|
-| **Sequential Write** (256 MiB, `F_NOCACHE`) | **223.7 MiB/s** (`fsync` 57.7 ms) | 142.1 MiB/s (`fsync` 591 ms) | **1.5×** |
-| **Sequential Read** (256 MiB, `F_NOCACHE`, 1 / 4 streams) | **196.1 / 217.3 MiB/s** | — | Near 2.5 GbE line rate |
-| **Random 4 KiB Read** (QD=16) | **9,913 IOPS** (p50 1.42 ms, p99 2.94 ms) | — | — |
-| **Random 4 KiB Write** (QD=16) | **5,622 IOPS** (p50 2.76 ms, `fsync` 1.20 ms) | 170 IOPS | **~33×** |
-| **Small Files Write** (200 × 32 KiB) | **~6,500–7,300 files/s** | 3.4 files/s | **~2,000×** |
-| **Metadata `stat`** (200 files) | **~255,000 files/s** | ~1,100 files/s | **~230×** |
-| **SQLite Transactions** (DELETE / WAL) | **1,921 tx/s** (DELETE) / **145k tx/s** (WAL) | 1.9 tx/s (WAL unsupported) | **~1,000×** |
+| **Sequential Write** (256 MiB, `F_NOCACHE`) | **226.3 MiB/s** (`fsync` 51.2 ms) | 142.1 MiB/s (`fsync` 591 ms) | **1.6×** |
+| **Sequential Read** (256 MiB, `F_NOCACHE`, 1 / 4 streams) | **213.8 / 220.4 MiB/s** (`99.93%` hit, `0.095 ms` avg) | — | Near 2.5 GbE line rate |
+| **Random 4 KiB Read** (QD=16) | **11,284 IOPS** (p50 1.32 ms, p99 3.06 ms) | — | — |
+| **Random 4 KiB Write** (QD=16) | **5,659 IOPS** (p50 2.66 ms, `fsync` 1.19 ms) | 170 IOPS | **~33×** |
+| **Small Files Write** (200 × 32 KiB) | **8,198 files/s** | 3.4 files/s | **~2,400×** |
+| **Metadata `stat`** (200 files) | **255k–883k files/s** | ~1,100 files/s | **>230×** |
+| **SQLite Transactions** (DELETE / WAL) | **1,604–1,921 tx/s** (DELETE) / **24k–145k tx/s** (WAL) | 1.9 tx/s (WAL unsupported) | **~1,000×** |
 
 > Why is block storage dramatically faster for small files, metadata, and SQLite? Because APFS manages file metadata, directory trees, and WAL journals locally in block space instead of issuing a network round-trip on every POSIX syscall.
 >
-> **Release Microbenchmarks** (protocol & engine overhead ceiling): hardware CRC32C **34.2 GiB/s**, iSCSI QD=16 4 KiB **171k IOPS**, NVMe/TCP QD=32 4 KiB **183k–198k IOPS**, `xVolumeDext` C++ ring **9.3M tasks/s**. See [docs/performance.md](docs/performance.md) for detailed FSKit baseline and bottleneck studies.
+> **Release Microbenchmarks** (protocol & engine overhead ceiling): hardware CRC32C **37.5–83.7 GiB/s** (fused copy+CRC32C **26.5–57.4 GiB/s**), `BlockStorageEngine` 4 KiB cached read **2.16M IOPS**, NVMe/TCP QD=32 4 KiB **515k–709k IOPS**, `xVolumeDext` C++ lock-free SPSC ring **7.6M–10.4M tasks/s**. See [docs/performance.md](docs/performance.md) for detailed FSKit baseline and bottleneck studies.
 
 ---
 
@@ -159,11 +159,11 @@ Secrets are never stored in JSON files and are saved exclusively in macOS Keycha
 swift build
 swift build -Xswiftc -DXVOLUME_DRIVERKIT
 
-# Run full Swift Testing suite (1,090 tests across 4 targets:
+# Run full Swift Testing suite (1,122 tests across 4 targets:
 # XVolumeCoreTests, iSCSIKitTests, NVMeKitTests, IntegrationTests)
 swift test --no-parallel
 
-# Run Python & C++ ASan+UBSan dext verification harness (16 tests)
+# Run Python & C++ ASan+UBSan dext verification harness (17 tests)
 python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 
 # Build unsigned app bundle & verify bundle structure/entitlements
