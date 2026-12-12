@@ -1,7 +1,8 @@
 #!/bin/bash
-# Build a notarized, stapled DMG of xVolume.
+# Build a notarized, stapled DMG of xVolume (default: dual-backend DriverKit + FSKit).
 #
-#   scripts/release.sh [--team-id <TEAM_ID>]          full pipeline (needs notary credentials)
+#   scripts/release.sh [--team-id <TEAM_ID>] [--backend driverkit|fskit]
+#                                      full pipeline (needs notary credentials)
 #   scripts/release.sh [--team-id <TEAM_ID>] --publish …and create the GitHub release from it
 #   scripts/release.sh [--team-id <TEAM_ID>] --skip-notarize signed DMG only — for iterating on
 #                                      THIS SCRIPT and nothing else.
@@ -50,10 +51,32 @@ NOTARY_PROFILE="${NOTARY_PROFILE:-xVolumeNotary}"
 SKIP_NOTARIZE=0
 PUBLISH=0
 CLI_TEAM_ID=""
+BACKEND="${XVOLUME_RELEASE_BACKEND:-driverkit}"
+PROFILES_DIR="${XVOLUME_PROFILES_DIR:-}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --skip-notarize) SKIP_NOTARIZE=1; shift ;;
         --publish)       PUBLISH=1; shift ;;
+        --driverkit)     BACKEND="driverkit"; shift ;;
+        --fskit)         BACKEND="fskit"; shift ;;
+        --backend)
+            [ $# -ge 2 ] || { printf 'option requires an argument: %s\n' "$1" >&2; exit 2; }
+            BACKEND=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')
+            shift 2
+            ;;
+        --backend=*)
+            BACKEND=$(printf '%s' "${1#--backend=}" | tr '[:upper:]' '[:lower:]')
+            shift
+            ;;
+        --profiles-dir)
+            [ $# -ge 2 ] || { printf 'option requires an argument: %s\n' "$1" >&2; exit 2; }
+            PROFILES_DIR="$2"
+            shift 2
+            ;;
+        --profiles-dir=*)
+            PROFILES_DIR="${1#--profiles-dir=}"
+            shift
+            ;;
         --team-id)
             [ $# -ge 2 ] || { printf 'option requires an argument: %s\n' "$1" >&2; exit 2; }
             CLI_TEAM_ID="$2"
@@ -66,6 +89,10 @@ while [ $# -gt 0 ]; do
         *) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
+case "$BACKEND" in
+    driverkit|fskit) ;;
+    *) printf 'invalid --backend %s (expected driverkit or fskit)\n' "$BACKEND" >&2; exit 2 ;;
+esac
 [ "$SKIP_NOTARIZE" -eq 1 ] && [ "$PUBLISH" -eq 1 ] && {
     echo "--publish and --skip-notarize are mutually exclusive: publishing an" >&2
     echo "unnotarized build would ship Gatekeeper failures to every downloader." >&2
@@ -101,11 +128,10 @@ echo "  version                $VERSION"
 # Mac with two Xcodes side by side quietly shipped a DMG built against whichever
 # SDK xcode-select happened to point at, differing from what CI had checked.
 #
-# An explicit DEVELOPER_DIR always wins. Otherwise: keep whatever xcode-select
-# already points at if it provides a macOS 27 SDK, and only reach for
-# /Applications/Xcode.app when it does not. That ordering matters — CI runners
-# select a correct Xcode by other means and must not be second-guessed by a path
-# that means something else there.
+# An explicit DEVELOPER_DIR (or XVOLUME_DEVELOPER_DIR) always wins. Otherwise:
+# keep whatever xcode-select already points at if it is a full Xcode with a
+# macOS 27 SDK (and DriverKit.platform when building DriverKit), and only search
+# standard install locations + Spotlight when it is not.
 sdk_version_of() {  # sdk_version_of <developer-dir or empty for current>
     if [ -n "${1:-}" ]; then
         DEVELOPER_DIR="$1" xcrun --sdk macosx --show-sdk-version 2>/dev/null
@@ -114,16 +140,52 @@ sdk_version_of() {  # sdk_version_of <developer-dir or empty for current>
     fi
 }
 
-if [ -z "${DEVELOPER_DIR:-}" ]; then
-    case "$(sdk_version_of '')" in
-        27.*|27) : ;;   # already correct; change nothing
-        *)
-            fallback=/Applications/Xcode.app/Contents/Developer
-            case "$(sdk_version_of "$fallback")" in
-                27.*|27) DEVELOPER_DIR="$fallback" ;;
-            esac
-            ;;
+toolchain_matches_27() {  # toolchain_matches_27 <developer-dir or empty for current>
+    local cand="${1:-}"
+    if [ -n "$cand" ]; then
+        [ -d "$cand" ] || return 1
+        DEVELOPER_DIR="$cand" xcodebuild -version >/dev/null 2>&1 || return 1
+        if [ "$BACKEND" = "driverkit" ] && [ ! -d "$cand/Platforms/DriverKit.platform" ]; then
+            return 1
+        fi
+    else
+        xcodebuild -version >/dev/null 2>&1 || return 1
+        if [ "$BACKEND" = "driverkit" ]; then
+            local active_dir
+            active_dir=$(xcode-select -p 2>/dev/null || true)
+            [ -d "$active_dir/Platforms/DriverKit.platform" ] || return 1
+        fi
+    fi
+    case "$(sdk_version_of "$cand")" in
+        27.*|27) return 0 ;;
+        *) return 1 ;;
     esac
+}
+
+if [ -z "${DEVELOPER_DIR:-}" ] && [ -n "${XVOLUME_DEVELOPER_DIR:-}" ]; then
+    DEVELOPER_DIR="$XVOLUME_DEVELOPER_DIR"
+fi
+
+if [ -z "${DEVELOPER_DIR:-}" ]; then
+    if ! toolchain_matches_27 ''; then
+        shopt -s nullglob
+        XCODE_CANDS=(
+            "/Applications/Xcode.app/Contents/Developer"
+            /Applications/Xcode*.app/Contents/Developer
+            "$HOME"/Applications/Xcode*.app/Contents/Developer
+            "$HOME"/.local/share/*/toolchains/*/Xcode*.app/Contents/Developer
+        )
+        shopt -u nullglob
+        while IFS= read -r spotlight_app; do
+            [ -n "$spotlight_app" ] && XCODE_CANDS+=("$spotlight_app/Contents/Developer")
+        done < <(mdfind 'kMDItemCFBundleIdentifier == "com.apple.dt.Xcode"' 2>/dev/null || true)
+        for cand in "${XCODE_CANDS[@]}"; do
+            if toolchain_matches_27 "$cand"; then
+                DEVELOPER_DIR="$cand"
+                break
+            fi
+        done
+    fi
 fi
 [ -z "${DEVELOPER_DIR:-}" ] || export DEVELOPER_DIR
 [ -z "${DEVELOPER_DIR:-}" ] || [ -d "$DEVELOPER_DIR" ] \
@@ -132,8 +194,17 @@ fi
 SDK_VERSION=$(sdk_version_of '')
 case "$SDK_VERSION" in
     27.*|27)
+        xcodebuild -version >/dev/null 2>&1 \
+            || die "xcodebuild is unavailable under ${DEVELOPER_DIR:-$(xcode-select -p)}; point DEVELOPER_DIR at a full Xcode carrying a macOS 27 SDK."
+        echo "  backend                $BACKEND"
         echo "  macOS SDK              $SDK_VERSION"
         echo "  toolchain              ${DEVELOPER_DIR:-$(xcode-select -p) (xcode-select)}"
+        if [ "$BACKEND" = "driverkit" ]; then
+            DEXT_SDK=$(xcrun --sdk driverkit --show-sdk-version 2>/dev/null || echo "missing")
+            [ "$DEXT_SDK" != "missing" ] \
+                || die "DriverKit SDK missing under ${DEVELOPER_DIR:-$(xcode-select -p)}; install Xcode with DriverKit.platform or pass --backend fskit."
+            echo "  DriverKit SDK          $DEXT_SDK"
+        fi
         ;;
     *)
         die "this builds against the macOS 27 SDK, and ${DEVELOPER_DIR:-$(xcode-select -p)} provides
@@ -160,11 +231,26 @@ fi
 [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] \
     || die "TEAM_ID '$TEAM_ID' is not a valid 10-character Apple Developer Team ID."
 
-SIGNING_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
-    | sed -n "s/.*\"\(Developer ID Application: .*($TEAM_ID)\)\".*/\1/p" | head -n 1)
-[ -n "$SIGNING_IDENTITY" ] \
+IDENTITY_LINE=$(security find-identity -v -p codesigning 2>/dev/null \
+    | grep -E "\"Developer ID Application: .* \\($TEAM_ID\\)\"" | head -n 1 || true)
+SIGNING_SHA1=$(printf '%s\n' "$IDENTITY_LINE" | awk '{print $2}')
+SIGNING_IDENTITY=$(printf '%s\n' "$IDENTITY_LINE" | sed -n "s/.*\"\(Developer ID Application: .*($TEAM_ID)\)\".*/\1/p")
+[ -n "$SIGNING_IDENTITY" ] && [[ "$SIGNING_SHA1" =~ ^[0-9A-Fa-f]{40}$ ]] \
     || die "no 'Developer ID Application' identity for team $TEAM_ID in the keychain"
-echo "  signing identity       $SIGNING_IDENTITY"
+echo "  signing identity       $SIGNING_IDENTITY ($SIGNING_SHA1)"
+
+if [ -z "$PROFILES_DIR" ]; then
+    if [ -d "$REPO/packaging/profiles" ] && find "$REPO/packaging/profiles" -maxdepth 1 \( -name '*.provisionprofile' -o -name '*.mobileprovision' \) -print -quit 2>/dev/null | grep -q .; then
+        PROFILES_DIR="$REPO/packaging/profiles"
+    elif [ -d "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" ]; then
+        PROFILES_DIR="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+    elif [ -d "$HOME/Library/MobileDevice/Provisioning Profiles" ]; then
+        PROFILES_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+    fi
+fi
+[ -n "$PROFILES_DIR" ] && [ -d "$PROFILES_DIR" ] \
+    || die "no provisioning profiles directory found. Place Developer ID profiles in packaging/profiles/ or pass --profiles-dir <dir>."
+echo "  profiles dir           $PROFILES_DIR"
 
 for t in xcodegen create-dmg; do
     command -v "$t" >/dev/null || die "$t not installed (brew install $t)"
@@ -319,43 +405,29 @@ else
 fi
 
 # --------------------------------------------------------------- 2/3. build it
-say "archiving"
+# Build Release binaries unsigned and sign inside-out with Developer ID +
+# explicit provisioning profiles from $PROFILES_DIR via stage-and-sign-app.sh.
+# This supports both manual Developer ID profiles created in the portal and
+# Xcode-managed profiles, needs no Apple ID login in Xcode, and packages the
+# full dual-backend DriverKit (.dext + TN3125 .daemon.app) + FSKit bundle when
+# --backend driverkit (default) is selected.
+say "building and Developer ID signing ($BACKEND)"
 rm -rf "$ARCHIVE" "$EXPORT" "$STAGE"
 mkdir -p "$BUILD"
-xcodebuild -project apps/xVolume.xcodeproj \
-    -scheme "$SCHEME" -configuration Release \
-    -archivePath "$ARCHIVE" -destination 'generic/platform=macOS' \
-    DEVELOPMENT_TEAM="$TEAM_ID" \
-    -allowProvisioningUpdates ${XCODE_AUTH[@]+"${XCODE_AUTH[@]}"} \
-    archive >"$BUILD/archive.log" 2>&1 \
-    || { tail -40 "$BUILD/archive.log"; die "archive failed (full log: $BUILD/archive.log)"; }
-
-# An archive containing more than one installed product gets no
-# ApplicationProperties, and -exportArchive then reports only
-#   exportOptionsPlist error for key "method" expected one {} but found developer-id
-# which says nothing about the actual cause. Diagnose it here instead. The usual
-# trigger is a helper target (a tool, a second app) missing SKIP_INSTALL=YES.
-if ! plutil -extract ApplicationProperties raw -expect dictionary \
-        "$ARCHIVE/Info.plist" >/dev/null 2>&1; then
-    echo "  archive products:" >&2
-    find "$ARCHIVE/Products" -maxdepth 3 -mindepth 1 | sed "s|$ARCHIVE/Products|    |" >&2
-    die "the archive has no ApplicationProperties, so -exportArchive cannot pick a
-distribution method. This usually means a helper target is being installed as a
-second top-level product; set SKIP_INSTALL: YES on it so it is only embedded."
-fi
-
-say "exporting Developer ID build"
-EXPORT_OPTIONS_PLIST="$BUILD/ExportOptions-DeveloperID.plist"
-sed "s/REPLACE_WITH_TEAM_ID/$TEAM_ID/g" packaging/ExportOptions-DeveloperID.plist > "$EXPORT_OPTIONS_PLIST"
-xcodebuild -exportArchive -archivePath "$ARCHIVE" \
-    -exportOptionsPlist "$EXPORT_OPTIONS_PLIST" \
-    -exportPath "$EXPORT" \
-    ${EXPORT_AUTH[@]+"${EXPORT_AUTH[@]}"} >"$BUILD/export.log" 2>&1 \
-    || { tail -40 "$BUILD/export.log"; die "export failed (full log: $BUILD/export.log)"; }
+"$REPO/scripts/stage-and-sign-app.sh" \
+    --backend "$BACKEND" \
+    --driverkit-auth production \
+    --team-id "$TEAM_ID" \
+    --signing-identity "$SIGNING_SHA1" \
+    --profiles-dir "$PROFILES_DIR" \
+    --output-dir "$EXPORT" >"$BUILD/stage-and-sign.log" 2>&1 \
+    || { tail -60 "$BUILD/stage-and-sign.log"; die "stage-and-sign-app.sh failed (full log: $BUILD/stage-and-sign.log)"; }
 
 APP="$EXPORT/$APP_NAME.app"
-[ -d "$APP" ] || die "expected $APP after export; found: $(ls "$EXPORT")"
-"$REPO/scripts/verify-app-bundle.sh" "$APP"
+[ -d "$APP" ] || die "expected $APP after staging; found: $(ls "$EXPORT")"
+VERIFY_FLAGS=(--require-signed --team-id "$TEAM_ID")
+[ "$BACKEND" = "driverkit" ] && VERIFY_FLAGS+=(--driverkit)
+"$REPO/scripts/verify-app-bundle.sh" "${VERIFY_FLAGS[@]}" "$APP"
 
 # ------------------------------------------------------- 4. signature assertions
 say "verifying signatures"
@@ -366,8 +438,16 @@ say "verifying signatures"
 [ -d "$APP/Contents/Extensions/xVolumeFSExtension.appex" ] \
     || die "the FSKit extension is missing from $APP/Contents/Extensions/"
 
-[ -x "$APP/Contents/MacOS/xvold" ] \
-    || die "the daemon is missing from $APP/Contents/MacOS/xvold"
+if [ "$BACKEND" = "driverkit" ]; then
+    DAEMON_BIN="$APP/Contents/Helpers/io.wangan.xvolume.daemon.app/Contents/MacOS/xvold"
+    DEXT_BUNDLE="$APP/Contents/Library/SystemExtensions/io.wangan.xvolume.dext.dext"
+    DAEMON_BUNDLE="$APP/Contents/Helpers/io.wangan.xvolume.daemon.app"
+    [ -d "$DEXT_BUNDLE" ] || die "the DriverKit dext is missing from $DEXT_BUNDLE"
+    [ -d "$DAEMON_BUNDLE" ] || die "the TN3125 daemon bundle is missing from $DAEMON_BUNDLE"
+else
+    DAEMON_BIN="$APP/Contents/MacOS/xvold"
+fi
+[ -x "$DAEMON_BIN" ] || die "the daemon is missing from $DAEMON_BIN"
 
 # SMAppService resolves a daemon by the *filename* of its plist, so a Label that
 # disagrees with the filename registers a service that can never be looked up
@@ -396,7 +476,7 @@ echo "  ok  LaunchDaemon $DAEMON_LABEL (one plist, label matches filename)"
 # the bypass path, so its presence in the binary is a compile-time fact rather
 # than an inference. A root daemon that accepts every connection must never be
 # something we can ship by accident.
-if strings -a "$APP/Contents/MacOS/xvold" | grep -q "Never ship this binary"; then
+if strings -a "$DAEMON_BIN" | grep -q "Never ship this binary"; then
     die "xvold was built with the DEBUG XPC-authorization bypass compiled in.
 It would accept a connection from any process on the machine. Archive Release."
 fi
@@ -407,10 +487,19 @@ echo "  ok  xvold has no DEBUG authorization bypass"
 # string in Info.plist could silently disagree with MARKETING_VERSION.
 # Assert that every embedded bundle reports the release version via
 # $(MARKETING_VERSION).
-for pair in "$APP:app" \
-            "$APP/Contents/Extensions/xVolumeFSExtension.appex:FSKit extension"; do
-    bundle=${pair%:*}; label=${pair##*:}
-    got=$(plutil -extract CFBundleShortVersionString raw "$bundle/Contents/Info.plist")
+VERSION_CHECKS=(
+    "$APP/Contents/Info.plist:app"
+    "$APP/Contents/Extensions/xVolumeFSExtension.appex/Contents/Info.plist:FSKit extension"
+)
+if [ "$BACKEND" = "driverkit" ]; then
+    VERSION_CHECKS+=(
+        "$DEXT_BUNDLE/Info.plist:DriverKit dext"
+        "$DAEMON_BUNDLE/Contents/Info.plist:daemon bundle"
+    )
+fi
+for pair in "${VERSION_CHECKS[@]}"; do
+    plist=${pair%:*}; label=${pair##*:}
+    got=$(plutil -extract CFBundleShortVersionString raw "$plist")
     [ "$got" = "$VERSION" ] \
         || die "$label reports version $got but this release is $VERSION.
 Check that its Info.plist uses \$(MARKETING_VERSION) rather than a literal."
@@ -444,11 +533,24 @@ while IFS= read -r f; do
 done < <(find "$APP" -type f -perm +111 -not -path "*/_CodeSignature/*")
 
 check_binary "$APP/Contents/Extensions/xVolumeFSExtension.appex" "xVolumeFSExtension.appex"
+if [ "$BACKEND" = "driverkit" ]; then
+    check_binary "$DEXT_BUNDLE" "io.wangan.xvolume.dext.dext"
+    check_binary "$DAEMON_BUNDLE" "io.wangan.xvolume.daemon.app"
+fi
 check_binary "$APP" "$APP_NAME.app"
 
-for b in "$APP" "$APP/Contents/Extensions/xVolumeFSExtension.appex"; do
-    [ -f "$b/Contents/embedded.provisionprofile" ] \
-        || die "${b#"$EXPORT"/}: no embedded.provisionprofile"
+PROFILE_CHECKS=(
+    "$APP/Contents/embedded.provisionprofile"
+    "$APP/Contents/Extensions/xVolumeFSExtension.appex/Contents/embedded.provisionprofile"
+)
+if [ "$BACKEND" = "driverkit" ]; then
+    PROFILE_CHECKS+=(
+        "$DEXT_BUNDLE/embedded.provisionprofile"
+        "$DAEMON_BUNDLE/Contents/embedded.provisionprofile"
+    )
+fi
+for p in "${PROFILE_CHECKS[@]}"; do
+    [ -f "$p" ] || die "${p#"$EXPORT"/}: missing embedded.provisionprofile"
 done
 echo "  ok  embedded provisioning profiles present"
 
@@ -560,6 +662,11 @@ else
 fi
 
 # ------------------------------------------------------- 9. sign for Sparkle
+BUILD_NUMBER=$(plutil -extract CFBundleVersion raw "$APP/Contents/Info.plist")
+ASSET_URL="https://github.com/$GH_REPO/releases/download/v$VERSION/$(basename "$DMG")"
+ED_SIG=""
+ED_LEN=""
+
 if [ "$SKIP_NOTARIZE" -eq 0 ] && [ "$SPARKLE_ENABLED" -eq 1 ]; then
     say "signing for Sparkle"
 
@@ -568,9 +675,15 @@ if [ "$SKIP_NOTARIZE" -eq 0 ] && [ "$SPARKLE_ENABLED" -eq 1 ]; then
         # This project's DerivedData only, and the newest copy: the first match
         # anywhere could be another app's Sparkle, or an older one of ours,
         # handed the private key.
-        SIGN_UPDATE=$(find ~/Library/Developer/Xcode/DerivedData/xVolume-* \
+        SIGN_UPDATE=$(find ~/Library/Developer/Xcode/DerivedData/xVolume-* "$BUILD" \
             -path "*/artifacts/sparkle/Sparkle/bin/sign_update" -type f -print0 2>/dev/null \
-            | xargs -0 ls -t 2>/dev/null | head -1)
+            | xargs -0 ls -t 2>/dev/null | head -1 || true)
+    fi
+    if [ -z "$SIGN_UPDATE" ]; then
+        xcodebuild -resolvePackageDependencies -project apps/xVolume.xcodeproj \
+            -scheme "$SCHEME" -derivedDataPath "$BUILD/sparkle-resolve" >/dev/null 2>&1 || true
+        SIGN_UPDATE=$(find "$BUILD/sparkle-resolve" \
+            -path "*/artifacts/sparkle/Sparkle/bin/sign_update" -type f 2>/dev/null | head -1 || true)
     fi
     [ -n "$SIGN_UPDATE" ] || die "sign_update not found. It ships in Sparkle's package
 artifacts, which appear once the app has been built at least once. Override the
@@ -598,32 +711,45 @@ search with SPARKLE_SIGN_UPDATE=/path/to/sign_update."
     [ -n "$ED_SIG" ] && [ -n "$ED_LEN" ] || die "could not read a signature out of: $SIGNED"
     echo "  ok  signed, $ED_LEN bytes"
 
-    BUILD_NUMBER=$(plutil -extract CFBundleVersion raw "$APP/Contents/Info.plist")
-    ASSET_URL="https://github.com/$GH_REPO/releases/download/v$VERSION/$(basename "$DMG")"
+    # Everything needed to write the feed entry, as data. CI builds from a tag
+    # but the feed lives on main, so it cannot just commit the appcast.xml this
+    # script edited — it has to re-apply the same entry to main's copy. Writing
+    # the values down is also how a failed run can be finished by hand without
+    # rebuilding, since the signature is over bytes that already exist.
+    cat >"$BUILD/release-metadata.env" <<EOF
+VERSION='$VERSION'
+BUILD_NUMBER='$BUILD_NUMBER'
+ED_SIGNATURE='$ED_SIG'
+ED_LENGTH='$ED_LEN'
+ASSET_URL='$ASSET_URL'
+MIN_SYSTEM='$MIN_SYSTEM'
+EOF
+fi
 
-    # ------------------------------------------------- 10. publish, then verify
-    #
-    # Publishing comes BEFORE the appcast is written, and the order is the whole
-    # point. The feed is a promise that a file exists at a URL; making the
-    # promise first is how this repo ended up advertising three downloads that
-    # GitHub had never heard of. Anything that goes wrong below leaves a
-    # published release and no feed entry, which is invisible to users — the
-    # reverse is a failed download for everyone.
-    if [ "$PUBLISH" -eq 1 ]; then
-        say "publishing v$VERSION"
-        NOTES=$(mktemp)
-        if [ -f "docs/release-notes/$VERSION.md" ]; then
-            cat "docs/release-notes/$VERSION.md" >"$NOTES"
-            gh release create "v$VERSION" --title "$VERSION" \
-                --notes-file "$NOTES" "$DMG" >/dev/null
-        else
-            # No hand-written notes: let GitHub assemble them from the commits.
-            gh release create "v$VERSION" --title "$VERSION" \
-                --generate-notes "$DMG" >/dev/null
-        fi
-        rm -f "$NOTES"
-        echo "  https://github.com/$GH_REPO/releases/tag/v$VERSION"
+# ------------------------------------------------- 10. publish, then verify
+#
+# Publishing comes BEFORE the appcast is written, and the order is the whole
+# point. The feed is a promise that a file exists at a URL; making the
+# promise first is how this repo ended up advertising three downloads that
+# GitHub had never heard of. Anything that goes wrong below leaves a
+# published release and no feed entry, which is invisible to users — the
+# reverse is a failed download for everyone.
+if [ "$SKIP_NOTARIZE" -eq 0 ] && [ "$PUBLISH" -eq 1 ]; then
+    say "publishing v$VERSION"
+    NOTES=$(mktemp)
+    if [ -f "docs/release-notes/$VERSION.md" ]; then
+        cat "docs/release-notes/$VERSION.md" >"$NOTES"
+        gh release create "v$VERSION" --title "$VERSION" \
+            --notes-file "$NOTES" "$DMG" >/dev/null
+    else
+        # No hand-written notes: let GitHub assemble them from the commits.
+        gh release create "v$VERSION" --title "$VERSION" \
+            --generate-notes "$DMG" >/dev/null
+    fi
+    rm -f "$NOTES"
+    echo "  https://github.com/$GH_REPO/releases/tag/v$VERSION"
 
+    if [ "$SPARKLE_ENABLED" -eq 1 ]; then
         # The gate that would have caught the %20 bug. A signature is over bytes;
         # an appcast entry is over a URL. Check that the URL actually serves
         # those bytes before promising it does. GitHub's CDN can take a moment
@@ -642,39 +768,12 @@ reject it — or fail outright on a 404 — and would say nothing useful about w
 The release is published; the feed has NOT been updated, so no user sees this."
         echo "  ok  $ASSET_URL serves $SERVED bytes"
 
-        # Last, and only here. This used to sit outside the --publish block and
-        # ran on every notarized build, leaving a rewritten feed in the working
-        # tree with a printed warning not to commit it. That warning was read by
-        # nobody and the file was committed twice: once advertising a length and
-        # signature that did not match the DMG already published under that
-        # version, which makes Sparkle download the real file, check it against
-        # the wrong signature, and refuse the update for every installed copy.
-        #
-        # Nothing consumed the local write in the first place. CI does not: the
-        # appcast-commit step checks out origin/main fresh and re-derives the
-        # entry from release-metadata.env, because a detached tag checkout has a
-        # stale feed. So on a developer machine it was read by no one and was
-        # only ever a way to break the feed by accident.
         say "updating the appcast"
         scripts/update-appcast.py \
             --version "$VERSION" --build "$BUILD_NUMBER" \
             --signature "$ED_SIG" --length "$ED_LEN" --url "$ASSET_URL" \
             --min-system "$MIN_SYSTEM"
     fi
-
-    # Everything needed to write the feed entry, as data. CI builds from a tag
-    # but the feed lives on main, so it cannot just commit the appcast.xml this
-    # script edited — it has to re-apply the same entry to main's copy. Writing
-    # the values down is also how a failed run can be finished by hand without
-    # rebuilding, since the signature is over bytes that already exist.
-    cat >"$BUILD/release-metadata.env" <<EOF
-VERSION='$VERSION'
-BUILD_NUMBER='$BUILD_NUMBER'
-ED_SIGNATURE='$ED_SIG'
-ED_LENGTH='$ED_LEN'
-ASSET_URL='$ASSET_URL'
-MIN_SYSTEM='$MIN_SYSTEM'
-EOF
 fi
 
 # ------------------------------------------------ 11. unregister what we built

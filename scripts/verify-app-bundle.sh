@@ -290,9 +290,10 @@ def inspect_codesign_dv(path: str) -> Tuple[bool, dict]:
 
 def extract_leaf_sha1(path: str) -> str:
     import tempfile
+    abs_path = os.path.abspath(path)
     with tempfile.TemporaryDirectory() as tmp:
         res = subprocess.run(
-            ["codesign", "-d", "--extract-certificates", path],
+            ["codesign", "-d", "--extract-certificates", abs_path],
             cwd=tmp,
             capture_output=True,
         )

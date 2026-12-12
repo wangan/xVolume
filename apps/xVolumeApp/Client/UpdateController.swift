@@ -44,7 +44,8 @@ final class UpdateController: NSObject, ObservableObject {
     @Published private(set) var pendingUpdateVersion: String?
 
     #if canImport(Sparkle)
-    private var controller: SPUStandardUpdaterController!
+    private var controller: SPUStandardUpdaterController?
+    private var canCheckCancellable: AnyCancellable?
     #endif
     /// Sparkle's resume block. @unchecked Sendable: the block is not typed
     /// Sendable but is only stored and called on the main actor.
@@ -54,25 +55,48 @@ final class UpdateController: NSObject, ObservableObject {
     private var resumeInstallation: InstallHandler?
     private var didStart = false
 
+    private static var isConfiguredInBundle: Bool {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let feed = (info["SUFeedURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let key = (info["SUPublicEDKey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !feed.isEmpty && !key.isEmpty && key != "REPLACE_WITH_SPARKLE_PUBLIC_KEY"
+    }
+
     override init() {
         super.init()
         #if canImport(Sparkle)
-        controller = SPUStandardUpdaterController(
-            startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
+        if Self.isConfiguredInBundle {
+            let updaterController = SPUStandardUpdaterController(
+                startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
+            controller = updaterController
+            canCheckForUpdates = updaterController.updater.canCheckForUpdates
+            canCheckCancellable = updaterController.updater
+                .publisher(for: \.canCheckForUpdates)
+                .sink { [weak self] canCheck in
+                    Task { @MainActor [weak self] in
+                        self?.canCheckForUpdates = canCheck
+                    }
+                }
+        }
         #endif
-        // Sparkle auto-update is disabled in xVolume (SUFeedURL is empty).
-        canCheckForUpdates = false
     }
 
-    /// Automatic updater startup is disabled in xVolume.
+    /// Start Sparkle once the app is ready (immediately on manual launch, or
+    /// after login auto-attach finishes). Safe to call more than once.
     func start() {
+        guard !didStart else { return }
         didStart = true
+        #if canImport(Sparkle)
+        guard let controller else { return }
+        controller.startUpdater()
+        canCheckForUpdates = controller.updater.canCheckForUpdates
+        #endif
     }
 
     func checkForUpdates() {
         guard canCheckForUpdates else { return }
         #if canImport(Sparkle)
-        controller.checkForUpdates(nil)
+        controller?.checkForUpdates(nil)
         #endif
     }
 

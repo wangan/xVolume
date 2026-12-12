@@ -176,7 +176,7 @@ LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServic
 #      --output-dir / STAGED_APP and --source-app or --source-dext.
 #    - Validate all provisioning profiles up front so a missing/unentitled profile
 #      fails immediately without creating directories or touching existing outputs.
-"$PY_BIN" - \
+XVOLUME_SIGNING_IDENTITY="$SIGNING_IDENTITY" "$PY_BIN" - \
     "$REPO" \
     "$BACKEND" \
     "$DRIVERKIT_AUTH" \
@@ -474,14 +474,19 @@ def discover_best_profiles(search_dir: str) -> Dict[str, str]:
             if "com.apple.developer.driverkit.allow-any-userclient-access" in ents:
                 if not (is_team_pinned and bid == DEXT_ID):
                     continue
+            target_sha1 = apple_dev_pin_sha1
+            if not target_sha1:
+                env_ident = os.environ.get("XVOLUME_SIGNING_IDENTITY", "").strip().lower()
+                if len(env_ident) == 40 and all(ch in "0123456789abcdef" for ch in env_ident):
+                    target_sha1 = env_ident
             cert_match = 1
-            if apple_dev_pin_sha1:
+            if target_sha1:
                 prof_certs = [
                     hashlib.sha1(c).hexdigest().lower()
                     for c in pl.get("DeveloperCertificates", [])
                     if isinstance(c, (bytes, bytearray))
                 ]
-                cert_match = 1 if apple_dev_pin_sha1 in prof_certs else 0
+                cert_match = 1 if target_sha1 in prof_certs else 0
             ent_match = 1 if profile_satisfies_entitlements(bid, ents) else 0
             rank = (cert_match, ent_match, exp_ts, cand)
             prev = best.get(bid)
@@ -721,7 +726,7 @@ if [ "$BACKEND" = "driverkit" ]; then
 fi
 
 # 4. Embed validated provisioning profiles + generate entitlements plists in Python 3.9+
-"$PY_BIN" - \
+XVOLUME_SIGNING_IDENTITY="$SIGNING_IDENTITY" "$PY_BIN" - \
     "$BACKEND" \
     "$DRIVERKIT_AUTH" \
     "$ALLOW_27_2_DATABUFFER" \
@@ -858,14 +863,19 @@ def discover_best_profiles(search_dir: str) -> Dict[str, str]:
             if "com.apple.developer.driverkit.allow-any-userclient-access" in ents:
                 if not (is_team_pinned and bid == DEXT_ID):
                     continue
+            target_sha1 = apple_dev_pin_sha1
+            if not target_sha1:
+                env_ident = os.environ.get("XVOLUME_SIGNING_IDENTITY", "").strip().lower()
+                if len(env_ident) == 40 and all(ch in "0123456789abcdef" for ch in env_ident):
+                    target_sha1 = env_ident
             cert_match = 1
-            if apple_dev_pin_sha1:
+            if target_sha1:
                 prof_certs = [
                     hashlib.sha1(c).hexdigest().lower()
                     for c in pl.get("DeveloperCertificates", [])
                     if isinstance(c, (bytes, bytearray))
                 ]
-                cert_match = 1 if apple_dev_pin_sha1 in prof_certs else 0
+                cert_match = 1 if target_sha1 in prof_certs else 0
             ent_match = 1 if profile_satisfies_entitlements(bid, ents) else 0
             rank = (cert_match, ent_match, exp_ts, cand)
             prev = best.get(bid)

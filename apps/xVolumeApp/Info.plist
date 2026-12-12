@@ -21,14 +21,15 @@
     <string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key>
     <string>$(CURRENT_PROJECT_VERSION)</string>
-    <!-- Sparkle auto-update is disabled in xVolume (SUFeedURL and
-         SUPublicEDKey are empty). -->
+    <!-- Sparkle auto-update feed & EdDSA public key. Automatic checks are on,
+         while unattended automatic installation remains disabled so updates are
+         never installed underneath an attached volume (see UpdateController). -->
     <key>SUFeedURL</key>
-    <string></string>
+    <string>https://raw.githubusercontent.com/wangan/xVolume/main/appcast.xml</string>
     <key>SUPublicEDKey</key>
-    <string></string>
+    <string>FYCCR4qLOHvCg2nuw8OVMS/ZXZpuc7Yg0rxasGE3RVA=</string>
     <key>SUEnableAutomaticChecks</key>
-    <false/>
+    <true/>
     <key>SUAutomaticallyUpdate</key>
     <false/>
     <key>SUAllowsAutomaticUpdates</key>

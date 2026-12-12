@@ -79,11 +79,19 @@ fi
 
 # Auto-discover full Xcode with DriverKit.platform if active DEVELOPER_DIR is CLT.
 if ! xcodebuild -version >/dev/null 2>&1; then
-    for cand in \
-        "${XVOLUME_DEVELOPER_DIR:-}" \
-        "/Applications/Xcode.app/Contents/Developer" \
-        /Applications/Xcode*.app/Contents/Developer \
-        "$HOME"/.local/share/*/toolchains/*/Xcode.app/Contents/Developer; do
+    shopt -s nullglob
+    XCODE_CANDS=(
+        "${XVOLUME_DEVELOPER_DIR:-}"
+        "/Applications/Xcode.app/Contents/Developer"
+        /Applications/Xcode*.app/Contents/Developer
+        "$HOME"/Applications/Xcode*.app/Contents/Developer
+        "$HOME"/.local/share/*/toolchains/*/Xcode*.app/Contents/Developer
+    )
+    shopt -u nullglob
+    while IFS= read -r spotlight_app; do
+        [ -n "$spotlight_app" ] && XCODE_CANDS+=("$spotlight_app/Contents/Developer")
+    done < <(mdfind 'kMDItemCFBundleIdentifier == "com.apple.dt.Xcode"' 2>/dev/null || true)
+    for cand in "${XCODE_CANDS[@]}"; do
         if [ -n "$cand" ] && [ -d "$cand/Platforms/DriverKit.platform" ] && DEVELOPER_DIR="$cand" xcodebuild -version >/dev/null 2>&1; then
             export DEVELOPER_DIR="$cand"
             echo "Using Xcode toolchain: $DEVELOPER_DIR"

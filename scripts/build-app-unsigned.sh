@@ -64,17 +64,38 @@ if [ "$DRIVERKIT_TEAM_PINNED" -eq 1 ]; then
     fi
 fi
 
-# Auto-discover a full Xcode toolchain with DriverKit.platform when DriverKit
-# is requested and the active DEVELOPER_DIR points at CommandLineTools.
-if [ "$ENABLE_DRIVERKIT" -eq 1 ] && ! xcodebuild -version >/dev/null 2>&1; then
-    for cand in \
-        "${XVOLUME_DEVELOPER_DIR:-}" \
-        "/Applications/Xcode.app/Contents/Developer" \
-        /Applications/Xcode*.app/Contents/Developer \
-        "$HOME"/.local/share/*/toolchains/*/Xcode.app/Contents/Developer; do
-        if [ -n "$cand" ] && [ -d "$cand/Platforms/DriverKit.platform" ] && DEVELOPER_DIR="$cand" xcodebuild -version >/dev/null 2>&1; then
+# Auto-discover a full Xcode toolchain (with DriverKit.platform when DriverKit
+# is requested) whenever active DEVELOPER_DIR points at CommandLineTools.
+if ! xcodebuild -version >/dev/null 2>&1; then
+    if [ -n "${XVOLUME_DEVELOPER_DIR:-}" ] && [ -d "${XVOLUME_DEVELOPER_DIR}" ]; then
+        if [ "$ENABLE_DRIVERKIT" -eq 0 ] || [ -d "${XVOLUME_DEVELOPER_DIR}/Platforms/DriverKit.platform" ]; then
+            if DEVELOPER_DIR="$XVOLUME_DEVELOPER_DIR" xcodebuild -version >/dev/null 2>&1; then
+                export DEVELOPER_DIR="$XVOLUME_DEVELOPER_DIR"
+                echo "Auto-selected Xcode toolchain (XVOLUME_DEVELOPER_DIR): $DEVELOPER_DIR"
+            fi
+        fi
+    fi
+fi
+if ! xcodebuild -version >/dev/null 2>&1; then
+    shopt -s nullglob
+    XCODE_CANDS=(
+        "/Applications/Xcode.app/Contents/Developer"
+        /Applications/Xcode*.app/Contents/Developer
+        "$HOME"/Applications/Xcode*.app/Contents/Developer
+        "$HOME"/.local/share/*/toolchains/*/Xcode*.app/Contents/Developer
+    )
+    shopt -u nullglob
+    while IFS= read -r spotlight_app; do
+        [ -n "$spotlight_app" ] && XCODE_CANDS+=("$spotlight_app/Contents/Developer")
+    done < <(mdfind 'kMDItemCFBundleIdentifier == "com.apple.dt.Xcode"' 2>/dev/null || true)
+    for cand in "${XCODE_CANDS[@]}"; do
+        [ -n "$cand" ] && [ -d "$cand" ] || continue
+        if [ "$ENABLE_DRIVERKIT" -eq 1 ] && [ ! -d "$cand/Platforms/DriverKit.platform" ]; then
+            continue
+        fi
+        if DEVELOPER_DIR="$cand" xcodebuild -version >/dev/null 2>&1; then
             export DEVELOPER_DIR="$cand"
-            echo "Auto-selected Xcode DriverKit toolchain: $DEVELOPER_DIR"
+            echo "Auto-selected Xcode toolchain: $DEVELOPER_DIR"
             break
         fi
     done
