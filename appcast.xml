@@ -1,8 +1,16 @@
-<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+<?xml version='1.0' encoding='utf-8'?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
   <channel>
     <title>xVolume</title>
     <description>Updates for xVolume.</description>
     <language>en</language>
+    <item>
+      <title>Version 0.9.0</title>
+      <pubDate>Sat, 12 Dec 2026 07:37:55 +0000</pubDate>
+      <sparkle:version>58</sparkle:version>
+      <sparkle:shortVersionString>0.9.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/wangan/xVolume/releases/download/v0.9.0/xVolume-0.9.0.dmg" length="17055458" type="application/octet-stream" sparkle:edSignature="FPGafdvZ5yiRvQzzcJn0RIHb2Im2SzEgUkbSUgNe2xZ/SN13TW9Jzn4T4b9nbh+/uLLAbOzuiG42WhWNIxcMBA==" />
+    </item>
   </channel>
 </rss>
